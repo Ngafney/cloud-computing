@@ -1,10 +1,14 @@
-# cloud-computing
+# StudyPartner AI
 
-A shared project built together with Claude.
+An AI study platform that turns university lecture slides into explanations, study guides, flashcards, quizzes, and an AI tutor. It runs on serverless AWS (Bedrock, Lambda, S3, and related services).
 
-- **New here?** Read [HOW-TO-MAKE-CHANGES.md](HOW-TO-MAKE-CHANGES.md). You don't need to know how to code.
-- **Rules for Claude** are in [CLAUDE.md](CLAUDE.md).
+| File | What it's for |
+|---|---|
+| [SPEC.md](SPEC.md) | **The full plan.** What we're building and how. This is the source of truth. |
+| [PROGRESS.md](PROGRESS.md) | Who's working on what, and what's done. |
+| [HOW-TO-MAKE-CHANGES.md](HOW-TO-MAKE-CHANGES.md) | **New here? Start with this.** How to make changes with Claude or Codex. No coding needed. |
+| [AGENTS.md](AGENTS.md) | Rules that Claude and Codex follow when they work on the code. |
 
 ## Status
 
-Project setup is still to come. The code and tech choices will be added here.
+Planning stage. No code yet. Setup and deployment instructions will be added once the project is built.
