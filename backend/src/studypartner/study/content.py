@@ -16,6 +16,7 @@ import re
 from typing import Any, Dict, Iterable, List, Set
 
 from .. import generation, prompts
+from ..validation import clean_note
 
 SKIPPED_KINDS = frozenset({"title", "section", "filler"})
 _KNOWN_KINDS = SKIPPED_KINDS | {"content", "incremental"}
@@ -110,7 +111,7 @@ def slide_notes(slide: Dict[str, Any], explanation_chars: int) -> str:
         lines.append("Key takeaways: " + " | ".join(_one_line(t, 200) for t in takeaways))
     if slide.get("visual_description"):
         lines.append("Visual: " + _one_line(slide["visual_description"], 300))
-    if slide.get("unreadable_notes"):
+    if clean_note(slide.get("unreadable_notes") or ""):
         lines.append("Unreadable or ambiguous: " + _one_line(slide["unreadable_notes"], 300))
     return "\n".join(lines)
 
