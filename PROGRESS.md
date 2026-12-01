@@ -9,7 +9,7 @@ Status values: `todo` · `in progress (name)` · `done`
 | Verify AWS account permissions | done | Lab blocks API Gateway, DynamoDB, SQS, Cognito, CloudFront (see docs/AWS-SETUP.md) |
 | Confirm Bedrock access to Nova Lite | done | `us.amazon.nova-lite-v1:0` works from CloudShell |
 | Budget alert | n/a | Lab has no Budgets; watch "Used $X of $75" + app's $2/day limit |
-| Single-slide multimodal inference test (tokens + latency) | todo | Owner: `scripts/bedrock_smoke_test.py` in CloudShell |
+| Single-slide multimodal inference test (tokens + latency) | done | 2026-11-30, Nova Lite, multimodal, title slide (1024 px JPEG): **2,596 in / 304 out tokens, 2,620 ms, ≈$0.00023** |
 | Minimal end-to-end pipeline for a 5-slide PDF | todo | Owner: deploy, then `scripts/try_pipeline.py` |
 
 ## P0: required MVP
