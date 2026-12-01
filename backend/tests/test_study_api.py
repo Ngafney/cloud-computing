@@ -18,7 +18,7 @@ from studypartner.util import today_utc
 FLASHCARD_KEYS = {"status", "cards", "generated_at", "model_id", "progress", "error_message"}
 CARD_KEYS = {"card_id", "front", "back", "type", "slide_numbers"}
 QUIZ_SUMMARY_KEYS = {"quiz_id", "status", "difficulty", "count", "types", "created_at", "attempt_count",
-                     "best_score", "error_message"}
+                     "best_score", "error_message", "requested_count"}
 QUIZ_KEYS = QUIZ_SUMMARY_KEYS | {"lecture_id", "generated_at", "model_id", "submitted", "questions", "result"}
 PUBLIC_QUESTION_KEYS = {"question_id", "type", "prompt", "choices", "slide_numbers", "difficulty"}
 HIDDEN_QUESTION_KEYS = {"answer", "explanation", "rubric", "tolerance", "computation"}
@@ -227,7 +227,7 @@ def test_quiz_lifecycle_from_request_to_ready(pipeline, lecture, s3):
 
     (summary,) = client.get(f"/lectures/{lecture_id}/quizzes")[1]["quizzes"]
     assert set(summary) == QUIZ_SUMMARY_KEYS
-    assert summary == {"quiz_id": quiz_id, "status": "generating", "difficulty": "hard", "count": 8,
+    assert summary == {"quiz_id": quiz_id, "status": "generating", "difficulty": "hard", "count": 8, "requested_count": 8,
                        "types": ["multiple_choice", "true_false"], "created_at": summary["created_at"],
                        "attempt_count": 0, "best_score": None, "error_message": None}
     status, view = client.get(f"/lectures/{lecture_id}/quizzes/{quiz_id}")

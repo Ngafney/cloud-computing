@@ -207,6 +207,7 @@ def quiz_summary(quiz: dict, now: float, stale_s: int) -> dict:
         "status": status,
         "difficulty": quiz.get("difficulty"),
         "count": int(quiz.get("count") or 0),
+        "requested_count": int(quiz.get("requested_count") or quiz.get("count") or 0),
         "types": quiz.get("types") or [],
         "created_at": quiz.get("created_at"),
         "attempt_count": len(quiz.get("attempts") or []),

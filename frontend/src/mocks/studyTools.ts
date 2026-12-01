@@ -268,6 +268,7 @@ function summaryOf(quiz: QuizRecord, now: number): QuizSummary {
     status: ready ? 'ready' : 'generating',
     difficulty: quiz.difficulty,
     count: ready ? quiz.questions.length : quiz.requested,
+    requested_count: quiz.requested,
     types: quiz.types,
     created_at: iso(quiz.createdAt),
     attempt_count: quiz.attempts.length,

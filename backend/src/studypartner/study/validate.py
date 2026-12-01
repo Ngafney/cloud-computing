@@ -294,7 +294,8 @@ def parse_questions(model_text: Any, *, valid_slides: Set[int], allowed_types: S
     Raises InvalidModelOutput only when the reply contains no items at all.
     """
     seen = set() if seen is None else seen
-    stats = {"received": 0, "accepted": 0, "dropped": 0, "unverifiable": 0, "mismatched": 0}
+    stats = {"received": 0, "accepted": 0, "dropped": 0, "duplicate": 0, "invalid": 0,
+             "unverifiable": 0, "mismatched": 0}
     questions: List[dict] = []
     for raw in extract_items(model_text, "questions"):
         stats["received"] += 1
@@ -302,6 +303,7 @@ def parse_questions(model_text: Any, *, valid_slides: Set[int], allowed_types: S
         mark = fingerprint(question["prompt"]) if question else ""
         if question is None or not mark or mark in seen:
             stats["dropped"] += 1
+            stats["duplicate" if question is not None and mark in seen else "invalid"] += 1
             continue
         seen.add(mark)
         questions.append(question)

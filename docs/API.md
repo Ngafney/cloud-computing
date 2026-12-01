@@ -242,6 +242,7 @@ type QuizSummary = {
   types: QuestionType[];
   created_at: string;
   attempt_count: number;
+  requested_count: number;        // how many the student asked for; count can be lower when the lecture runs short
   best_score: number | null;       // best percent (0..100) over all attempts; null if never submitted
   error_message: string | null;    // set when status = "failed"
 };
