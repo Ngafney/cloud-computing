@@ -107,6 +107,8 @@ export type QuizSummary = {
   difficulty: QuizDifficulty
   /** questions in the quiz (the number asked for until it is ready) */
   count: number
+  /** how many questions the student asked for (count can be lower when the lecture ran short) */
+  requested_count?: number
   types: QuestionType[]
   created_at: string
   attempt_count: number

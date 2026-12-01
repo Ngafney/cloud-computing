@@ -388,7 +388,8 @@ def test_a_retried_quiz_job_keeps_the_questions_it_already_paid_for(pipeline, le
     assert [q["prompt"] for q in quiz["questions"][:10]] == [f"Which statement about topic {100 + n} is correct?"
                                                            for n in range(10)]
     assert len(bedrock_runtime.quiz_requests()) == 3                             # 10 + failed call + the other 10
-    assert "Write exactly 10 practice questions" in bedrock_runtime.prompt_text(bedrock_runtime.quiz_requests()[-1])
+    # 10 still missing + a margin of 3 for questions that get thrown away
+    assert "Write exactly 13 practice questions" in bedrock_runtime.prompt_text(bedrock_runtime.quiz_requests()[-1])
 
 
 def test_a_quiz_job_that_keeps_crashing_is_marked_failed(pipeline, lecture, s3, bedrock_runtime, cfg):

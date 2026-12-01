@@ -48,9 +48,9 @@ class StudySettings:
     # --- Practice quizzes (SPEC 2.6) ------------------------------------------
     quiz_min_questions: int = 5
     quiz_max_questions: int = 20
-    quiz_questions_per_call: int = 10       # bigger quizzes are written in several model calls
+    quiz_questions_per_call: int = 13       # bigger quizzes are written in several model calls
     quiz_max_output_tokens: int = 5000
-    quiz_extra_calls: int = 2               # top-up calls allowed when questions were dropped
+    quiz_extra_calls: int = 3               # top-up calls allowed when questions were dropped
     max_quizzes_per_day: int = 10           # per user, UTC day
     max_attempts_per_quiz: int = 20         # stored attempts; the oldest are dropped
     numeric_tolerance: float = 0.01         # relative tolerance for computational answers

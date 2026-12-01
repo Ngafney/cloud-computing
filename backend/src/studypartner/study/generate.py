@@ -144,6 +144,48 @@ def _plan_for_call(plan: Dict[str, int], questions: List[dict], ask: int) -> Dic
     return _apportion(ask, missing)
 
 
+def _pick(new: List[dict], plan: Dict[str, int], questions: List[dict], need: int) -> List[dict]:
+    """Up to `need` of the new questions, preferring the types the quiz still lacks.
+
+    Calls ask for a few extra questions as a margin; when they all survive, the
+    surplus is dropped here without upsetting the planned mix of types.
+    """
+    if len(new) <= need:
+        return new
+    lacking = dict(plan)
+    for question in questions:
+        lacking[question["type"]] = lacking.get(question["type"], 0) - 1
+    keep: List[int] = []
+    for index, question in enumerate(new):
+        if len(keep) < need and lacking.get(question["type"], 0) > 0:
+            lacking[question["type"]] -= 1
+            keep.append(index)
+    for index in range(len(new)):
+        if len(keep) >= need:
+            break
+        if index not in keep:
+            keep.append(index)
+    return [new[index] for index in sorted(keep)]          # keep the model's order
+
+
+def _least_covered(slides: List[dict], questions: List[dict], share: float = 0.5) -> List[int]:
+    """The slides the quiz has asked least about so far (about half of them), in slide order.
+
+    Every call sees the same lecture, so without a nudge later calls mostly repeat the
+    first call's questions, which are then thrown away as duplicates.
+    """
+    numbers = [slide["slide_number"] for slide in slides]
+    used: Dict[int, int] = {n: 0 for n in numbers}
+    for question in questions:
+        for n in question.get("slide_numbers") or []:
+            if n in used:
+                used[n] += 1
+    keep = max(1, math.ceil(len(numbers) * share))
+    order = {n: i for i, n in enumerate(numbers)}
+    chosen = sorted(numbers, key=lambda n: (used[n], order[n]))[:keep]
+    return sorted(chosen)
+
+
 def generate_quiz_questions(bedrock: BedrockClient, cfg: Config, settings: StudySettings, *,
                             lecture_title: str, slides: List[dict], study_guide: str,
                             difficulty: str, count: int, types: Sequence[str], usage: Usage,
@@ -172,11 +214,13 @@ def generate_quiz_questions(bedrock: BedrockClient, cfg: Config, settings: Study
 
     while len(questions) < count and calls < max_calls and unusable_in_a_row < 2:
         need = count - len(questions)
-        ask = min(need, per_call)
+        # Ask for a margin: some questions are always thrown away (duplicates, unusable answer keys).
+        ask = min(per_call, need + max(2, math.ceil(need * 0.3)))
         messages = prompts.build_quiz_messages(
             lecture_title=lecture_title, slides=selected, study_guide=study_guide, total_slides=len(slides),
             difficulty=difficulty, count=ask, plan=_plan_for_call(plan, questions, ask), allowed_types=types,
             avoid=[q["prompt"] for q in questions],
+            focus_slides=_least_covered(selected, questions) if questions else (),
             notes_max_chars=settings.notes_max_chars, guide_max_chars=settings.guide_max_chars,
             retry=unusable_in_a_row > 0,
         )
@@ -197,7 +241,7 @@ def generate_quiz_questions(bedrock: BedrockClient, cfg: Config, settings: Study
                   stop_reason=result.stop_reason, **stats)
         if new:
             unusable_in_a_row = 0
-            questions.extend(new[:need])
+            questions.extend(_pick(new, plan, questions, need))
             if on_progress is not None:
                 on_progress(questions)
         else:

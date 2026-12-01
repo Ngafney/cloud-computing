@@ -1,4 +1,5 @@
 """Flashcard and quiz generation without AWS: slide selection, prompts, validation, model loops."""
+import math
 import json
 import random
 
@@ -212,7 +213,7 @@ def test_multiple_choice_answer_becomes_an_index():
     assert questions[3]["choices"] == ["one", "two", "three", "four"]            # labels removed
     assert questions[4]["choices"] == ["one", "two", "three"]
     assert set(questions[0]) == {"type", "prompt", "choices", "answer", "explanation", "slide_numbers", "difficulty"}
-    assert stats == {"received": 6, "accepted": 6, "dropped": 0, "unverifiable": 0, "mismatched": 0}
+    assert stats == {"received": 6, "accepted": 6, "dropped": 0, "duplicate": 0, "invalid": 0, "unverifiable": 0, "mismatched": 0}
 
 
 @pytest.mark.parametrize("ambiguous", [0, 1, 3, "2", {"index": 1}, ["Right answer 1"]])
@@ -285,7 +286,7 @@ def test_computational_answers_are_recomputed_not_trusted():
         computational_question(4, answer=None, computation="sqrt(2) * 3", tolerance=0.5),
         computational_question(5, computation="6 / 2", answer=3, tolerance=0.002),
     ])
-    assert stats == {"received": 5, "accepted": 5, "dropped": 0, "unverifiable": 0, "mismatched": 1}
+    assert stats == {"received": 5, "accepted": 5, "dropped": 0, "duplicate": 0, "invalid": 0, "unverifiable": 0, "mismatched": 1}
     first, wrong, counted, no_claim, exact = questions
     assert first["answer"] == pytest.approx(0.1610169492) and first["tolerance"] == 0.01
     assert first["computation"] == "0.95*0.01 / (0.95*0.01 + 0.05*0.99)"
@@ -440,7 +441,7 @@ def test_a_large_quiz_is_written_in_chunks_without_repeating_questions(bedrock, 
     progress = []
     questions = make_quiz(bedrock, cfg, count=20, on_progress=lambda done: progress.append(len(done)))
     assert len(questions) == 20 and len({q["prompt"] for q in questions}) == 20
-    assert len(bedrock_runtime.requests) == 2 and progress == [10, 20]
+    assert len(bedrock_runtime.requests) == 2 and progress == [13, 20]          # first call asks for 13 (a margin over 10... capped at 13)
     second = bedrock_runtime.prompt_text(bedrock_runtime.requests[1])
     assert "Write exactly 10 practice questions" in second and "already written for this quiz" in second
     assert questions[0]["prompt"][:40] in second
@@ -453,15 +454,16 @@ def test_dropped_questions_are_topped_up_with_a_bounded_number_of_calls(bedrock,
     bedrock_runtime.replies.append(quiz_reply([mc_question(101), mc_question(102)] + unverifiable))
     questions = make_quiz(bedrock, cfg, count=5, types=["multiple_choice", "computational"])
     assert len(questions) == 5 and len(bedrock_runtime.requests) == 2
-    assert "Write exactly 3 practice questions" in bedrock_runtime.prompt_text(bedrock_runtime.requests[1])
+    assert "Write exactly 5 practice questions" in bedrock_runtime.prompt_text(bedrock_runtime.requests[1])
 
     bedrock_runtime.requests.clear()
     always_two = [quiz_reply([mc_question(10 * call + 1), mc_question(10 * call + 2)]) for call in range(10)]
     bedrock_runtime.replies.extend(always_two)
     usage = generate.Usage()
     questions = make_quiz(bedrock, cfg, count=20, types=["multiple_choice"], usage=usage)
-    assert len(bedrock_runtime.requests) == 2 + SETTINGS.quiz_extra_calls == usage.model_calls    # then it stops
-    assert len(questions) == 8                                                    # fewer than asked, still usable
+    calls = math.ceil(20 / SETTINGS.quiz_questions_per_call) + SETTINGS.quiz_extra_calls
+    assert len(bedrock_runtime.requests) == calls == usage.model_calls          # then it stops
+    assert len(questions) == 2 * calls                                           # fewer than asked, still usable
     bedrock_runtime.replies.clear()
 
 
@@ -484,7 +486,7 @@ def test_an_interrupted_quiz_job_only_writes_the_missing_questions(bedrock, bedr
     questions = make_quiz(bedrock, cfg, count=10, existing=first)
     assert len(questions) == 10 and [q["prompt"] for q in questions[:7]] == [q["prompt"] for q in first]
     (request,) = bedrock_runtime.requests
-    assert "Write exactly 3 practice questions" in bedrock_runtime.prompt_text(request)
+    assert "Write exactly 5 practice questions" in bedrock_runtime.prompt_text(request)
     assert [q["question_id"] for q in questions] == [f"q{n:02d}" for n in range(1, 11)]
 
 
@@ -495,3 +497,25 @@ def test_quiz_generation_stops_when_the_invocation_runs_out_of_time(bedrock, bed
     with pytest.raises(TransientError):
         make_quiz(bedrock, cfg, count=5, deadline=time.monotonic() + 5, on_progress=saved.append)
     assert bedrock_runtime.requests == [] and saved == []
+
+
+def test_follow_up_calls_ask_for_a_margin_and_focus_on_uncovered_slides(bedrock, bedrock_runtime, cfg):
+    # The first call covers slide 1 only, then the next call must point the model at the other slides.
+    bedrock_runtime.replies.append(quiz_reply([mc_question(n) for n in range(1, 5)]))
+    bedrock_runtime.replies.append(quiz_reply([mc_question(n) for n in range(11, 21)]))
+    questions = make_quiz(bedrock, cfg, count=8, types=["multiple_choice"])
+    assert len(questions) == 8
+    first, second = (bedrock_runtime.prompt_text(r) for r in bedrock_runtime.requests[:2])
+    assert "Write exactly 11 practice questions" in first             # 8 + a margin of 3 (30%)
+    assert "cover least" not in first
+    assert "Write exactly 6 practice questions" in second             # 4 missing + a margin of 2
+    assert "cover least: Slide 2, Slide 3" in second
+
+
+def test_duplicates_and_invalid_questions_are_counted_separately():
+    from studypartner.study import validate as v
+    seen = {v.fingerprint("Which statement about topic 1 is correct?")}
+    reply = quiz_reply([mc_question(1), mc_question(2), mc_question(3, answer="not a choice")])
+    _, stats = v.parse_questions(reply, valid_slides={1, 2, 3}, allowed_types=["multiple_choice"],
+                                 difficulty="medium", seen=seen)
+    assert stats["accepted"] == 1 and stats["duplicate"] == 1 and stats["invalid"] == 1 and stats["dropped"] == 2

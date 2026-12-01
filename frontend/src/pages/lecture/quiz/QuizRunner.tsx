@@ -60,6 +60,12 @@ export function QuizRunner({ lecture, quiz, isRetake, onSubmitted, onCancelRetak
 
   return (
     <form onSubmit={onSubmit} aria-label="Practice quiz" noValidate>
+      {!isRetake && (quiz.requested_count ?? 0) > questions.length && (
+        <Callout className="mb-4" title={`${questions.length} of ${quiz.requested_count} questions`}>
+          This lecture only had material for {questions.length} good, different questions at this level, so the
+          quiz is shorter than you asked for. Try another difficulty or more question types for extra practice.
+        </Callout>
+      )}
       {isRetake && (
         <Callout className="mb-4" title="Retaking this quiz">
           Same questions, fresh answers. Your best score is kept.
