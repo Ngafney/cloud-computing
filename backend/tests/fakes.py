@@ -221,6 +221,12 @@ class FakeBedrockRuntime:
     def guide_requests(self) -> List[dict]:
         return [r for r in self.requests if "This is slide" not in self.prompt_text(r)]
 
+    def invoke_model(self, **request: Any) -> dict:
+        """Embeddings (InvokeModel). This fake answers like an account where the embedding model
+        is not enabled, so the pipeline tests keep their exact token and cost numbers; the
+        tutor tests use `tutor_fakes.EmbeddingBedrockRuntime`, which really returns vectors."""
+        raise client_error("AccessDeniedException", 403, "InvokeModel")
+
 
 class FakeLambdaClient:
     """Records asynchronous invokes instead of running them."""

@@ -136,6 +136,72 @@ export type LectureMetricsRow = LectureMetrics & {
   slide_count: number | null
   processing_mode: ProcessingMode
 }
-export type MetricsResponse = { lectures: LectureMetricsRow[] }
+export type MetricsResponse = { lectures: LectureMetricsRow[]; tutor?: TutorDailyMetrics[] }
 
 export type ApiErrorBody = { error: { code: string; message: string } }
+
+/* ---- AI tutor (POST /chat) ---- */
+
+/** Ask about one lecture, or about every finished lecture of a course. */
+export type TutorScope = { type: 'lecture'; lecture_id: string } | { type: 'course'; course_id: string }
+
+export type TutorCitation = { lecture_id: string; lecture_title: string; slide_number: number }
+
+/**
+ * One earlier turn of the conversation. The browser keeps the conversation
+ * (the server stores none of it) and sends the last 6 turns along.
+ */
+export type ChatTurn = {
+  role: 'user' | 'assistant'
+  content: string
+  /** For assistant turns: the slides that answer cited, so a follow-up knows what "this" means. */
+  citations?: { lecture_id: string; slide_number: number }[]
+}
+
+export type ChatRequestBody = { question: string; scope: TutorScope; history?: ChatTurn[] }
+
+export type RetrievalMode = 'semantic' | 'keyword' | 'hybrid'
+
+export type ChatUsage = {
+  input_tokens: number
+  output_tokens: number
+  embedding_tokens: number
+  retrieval_ms: number
+  inference_ms: number
+  estimated_cost_usd: number
+  retrieval_mode: RetrievalMode
+  retrieved_slides: number
+  image_attached: boolean
+}
+
+export type ChatResponse = {
+  /** Markdown + LaTeX, with [Slide N] citations inline */
+  answer: string
+  citations: TutorCitation[]
+  /** false when the answer is not backed by the student's slides */
+  supported: boolean
+  usage: ChatUsage
+  /** questions left today (30 per day, resets at midnight UTC) */
+  remaining_today: number
+}
+
+/** One day of tutor use, from GET /metrics. */
+export type TutorDailyMetrics = {
+  day: string
+  questions: number
+  input_tokens: number
+  output_tokens: number
+  embedding_tokens: number
+  retrieved_slides: number
+  retrieval_ms: number
+  inference_ms: number
+  avg_retrieval_ms: number
+  avg_inference_ms: number
+  estimated_cost_usd: number
+  avg_cost_usd: number
+  semantic: number
+  keyword: number
+  hybrid: number
+  images: number
+  unsupported: number
+}

@@ -88,6 +88,26 @@ class Config:
     upload_url_expires_s: int = 300
     download_url_expires_s: int = 300
 
+    # --- AI tutor (retrieval + chat) ----------------------------------------
+    embedding_model_id: str = "amazon.titan-embed-text-v2:0"
+    embedding_dimensions: int = 512         # Titan V2 supports 256, 512 and 1024
+    # USD per 1,000 input tokens. Verify on https://aws.amazon.com/bedrock/pricing/
+    price_embedding_per_1k_usd: float = 0.00002
+    tutor_daily_limit: int = 30             # questions per user per UTC day (SPEC section 11)
+    tutor_max_output_tokens: int = 900
+    tutor_top_k: int = 6                    # slides retrieved per question
+    tutor_min_similarity: float = 0.15      # cosine similarity a retrieved slide must reach
+    tutor_fallback_k: int = 3               # slides used when nothing reaches the minimum
+    tutor_max_lectures: int = 20            # lectures searched for a whole-course question
+    tutor_max_question_chars: int = 1000
+    tutor_history_turns: int = 6            # client-held turns that are sent to the model
+    tutor_history_chars: int = 1200         # each turn is trimmed to this
+    tutor_context_chars: int = 12000        # slide notes sent to the model, in total
+    tutor_index_text_chars: int = 1500      # text kept (and embedded) per slide
+    tutor_read_timeout_s: int = 20          # the chat runs inside a 30 s API request
+    tutor_max_retries: int = 1
+    tutor_time_budget_s: int = 27
+
     @property
     def max_pdf_bytes(self) -> int:
         return self.max_pdf_mb * 1024 * 1024
@@ -153,4 +173,25 @@ class Config:
             login_lockout_s=_int(env, "LOGIN_LOCKOUT_S", d.login_lockout_s),
             upload_url_expires_s=_int(env, "UPLOAD_URL_EXPIRES_S", d.upload_url_expires_s),
             download_url_expires_s=_int(env, "DOWNLOAD_URL_EXPIRES_S", d.download_url_expires_s),
+            embedding_model_id=_str(env, "EMBEDDING_MODEL_ID", d.embedding_model_id),
+            embedding_dimensions=_int(env, "EMBEDDING_DIMENSIONS", d.embedding_dimensions),
+            price_embedding_per_1k_usd=_float(
+                env, "PRICE_EMBEDDING_PER_1K_USD", d.price_embedding_per_1k_usd),
+            tutor_daily_limit=max(0, _int(env, "TUTOR_DAILY_LIMIT", d.tutor_daily_limit)),
+            tutor_max_output_tokens=max(
+                100, _int(env, "TUTOR_MAX_OUTPUT_TOKENS", d.tutor_max_output_tokens)),
+            tutor_top_k=max(1, _int(env, "TUTOR_TOP_K", d.tutor_top_k)),
+            tutor_min_similarity=_float(env, "TUTOR_MIN_SIMILARITY", d.tutor_min_similarity),
+            tutor_fallback_k=max(0, _int(env, "TUTOR_FALLBACK_K", d.tutor_fallback_k)),
+            tutor_max_lectures=max(1, _int(env, "TUTOR_MAX_LECTURES", d.tutor_max_lectures)),
+            tutor_max_question_chars=max(
+                50, _int(env, "TUTOR_MAX_QUESTION_CHARS", d.tutor_max_question_chars)),
+            tutor_history_turns=max(0, _int(env, "TUTOR_HISTORY_TURNS", d.tutor_history_turns)),
+            tutor_history_chars=max(100, _int(env, "TUTOR_HISTORY_CHARS", d.tutor_history_chars)),
+            tutor_context_chars=max(2000, _int(env, "TUTOR_CONTEXT_CHARS", d.tutor_context_chars)),
+            tutor_index_text_chars=max(
+                200, _int(env, "TUTOR_INDEX_TEXT_CHARS", d.tutor_index_text_chars)),
+            tutor_read_timeout_s=max(5, _int(env, "TUTOR_READ_TIMEOUT_S", d.tutor_read_timeout_s)),
+            tutor_max_retries=max(0, _int(env, "TUTOR_MAX_RETRIES", d.tutor_max_retries)),
+            tutor_time_budget_s=max(10, _int(env, "TUTOR_TIME_BUDGET_S", d.tutor_time_budget_s)),
         )

@@ -1,4 +1,4 @@
-import { ArrowLeft, BookOpenText, SearchX, UploadCloud } from 'lucide-react'
+import { ArrowLeft, BookOpenText, MessagesSquare, SearchX, UploadCloud } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { errorMessage, isNotFound } from '@/api/errors'
@@ -10,6 +10,7 @@ import { useLiveLecture } from '@/features/useLiveLecture'
 import { cn } from '@/lib/cn'
 import { useDocumentTitle, useElementWidth } from '@/lib/hooks'
 import { isActiveStatus, progressLabel, progressPercent } from '@/lib/lecture'
+import { slideQuestion, tutorPath } from '@/lib/tutor'
 import { ExplanationPane } from './viewer/ExplanationPane'
 import { PdfPane } from './viewer/PdfPane'
 import { usePdfDocument } from './viewer/usePdfDocument'
@@ -200,6 +201,20 @@ export default function LectureViewerPage() {
               {progressLabel(lecture)}…
             </p>
           </div>
+        )}
+
+        {lecture.status === 'completed' && (
+          <Link
+            to={tutorPath(lecture.course_id, { lectureId: lecture.lecture_id, ask: slideQuestion(page) })}
+            className={buttonClasses('secondary', 'sm')}
+            aria-label={`Ask the tutor about slide ${page}`}
+            title="Ask the tutor about this slide"
+          >
+            <MessagesSquare className="h-4 w-4" aria-hidden="true" />
+            <span>
+              Ask the tutor<span className="hidden xl:inline"> about this slide</span>
+            </span>
+          </Link>
         )}
 
         {lecture.status === 'completed' && (

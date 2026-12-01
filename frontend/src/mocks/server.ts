@@ -32,6 +32,7 @@ import {
   sampleStudyGuide,
 } from './sampleData'
 import { buildSampleLecturePdf } from './samplePdf'
+import { mockTutorChat, mockTutorMetrics } from './tutor'
 
 const MOCK_STORAGE_URL = 'https://mock-storage.studypartner.invalid/upload'
 const MAX_LECTURES_PER_USER = 20
@@ -679,8 +680,27 @@ function route(method: string, path: string, init: RequestInit): Response {
     return json(studyGuide)
   }
 
+  /* AI tutor: canned answers that cite the sample slides (see ./tutor.ts) */
+  if (a === 'chat' && is('POST', 1)) {
+    const reply = mockTutorChat(
+      readBody(init),
+      {
+        lecture: (lectureId) => {
+          const record = db.lectures.get(lectureId)
+          return record ? snapshot(record) : null
+        },
+        courseLectures: (courseId) =>
+          db.courses.has(courseId)
+            ? [...db.lectures.values()].filter((r) => r.lecture.course_id === courseId).map(snapshot)
+            : null,
+      },
+      mockSettings.now(),
+    )
+    return json(reply.body, reply.status)
+  }
+
   /* Metrics */
-  if (a === 'metrics' && is('GET', 1)) return json({ lectures: metricsRows() })
+  if (a === 'metrics' && is('GET', 1)) return json({ lectures: metricsRows(), tutor: mockTutorMetrics() })
   if (a === 'metrics.csv' && is('GET', 1)) {
     return new Response(metricsCsv(), { status: 200, headers: { 'Content-Type': 'text/csv' } })
   }

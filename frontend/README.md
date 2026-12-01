@@ -111,5 +111,6 @@ frontend/
 - **Uploads** follow the contract exactly: ask the API for an upload form, send every form field first and the file last straight to S3 (with no `Authorization` header), then check `/status` every 3 seconds. Files are checked in the browser first (PDF only, 25 MB at most). If the upload fails, the half-created lecture is deleted so it doesn't count towards the 20-lecture limit.
 - **The PDF viewer** uses PDF.js. The link to a PDF only lasts five minutes, so the viewer asks for a new link each time, downloads the whole file straight away, and tries once more with a fresh link if storage refuses it.
 - **AI text is treated as untrusted.** Markdown from the backend is rendered without raw HTML, and maths is rendered with KaTeX in its safe mode.
-- **Flashcards, Practice Quiz and AI Tutor** are "coming soon" placeholders (P1 in `SPEC.md`).
+- **Flashcards and Practice Quiz** are "coming soon" placeholders (P1 in `SPEC.md`).
+- **AI Tutor** (the last tab of a course, `pages/course/TutorTab.tsx`) is a chat about one lecture or the whole course. Each answer lists the slides it comes from as links into the viewer, and an answer that is not backed by your slides is marked "Not from your lecture materials". The conversation is kept in the browser tab only (sessionStorage); the server stores none of it. In demo mode the answers are hand-written samples for the sample lecture.
 - **Light and dark mode** follow your device by default. Change it in Settings or with the sun/moon button.
