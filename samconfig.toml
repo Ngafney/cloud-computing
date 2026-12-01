@@ -15,7 +15,9 @@ stack_name = "studypartner"
 region = "us-east-1"
 
 [default.build.parameters]
-cached = true
+# No build cache: CloudShell has only 1 GB of disk, and the cache keeps a
+# second copy of every Python dependency.
+cached = false
 parallel = true
 
 [default.validate.parameters]

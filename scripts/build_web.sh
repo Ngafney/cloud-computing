@@ -53,5 +53,12 @@ if [ -n "$BIG" ]; then
   echo "$BIG" >&2
 fi
 
+# Free disk space: CloudShell has only 1 GB, and `sam build` needs room next.
+# Set KEEP_NODE_MODULES=1 to skip this (e.g. on your own computer).
+if [ "${KEEP_NODE_MODULES:-0}" != "1" ]; then
+  echo "==> Removing frontend/node_modules, frontend/dist and the npm cache to free disk space"
+  rm -rf "$FRONTEND/node_modules" "$FRONTEND/dist" "$HOME/.npm/_cacache"
+fi
+
 echo "==> Done: $(find "$TARGET" -type f | wc -l | tr -d ' ') files in web/dist ($(du -sh "$TARGET" | cut -f1))"
 echo "Next: sam build && sam deploy"

@@ -53,6 +53,10 @@ sam build
 sam deploy
 ```
 - `build_web.sh` builds the website. If it says **Node is too old**, run the install line it prints, then run it again.
+- **"No space left on device":** CloudShell only has 1 GB. Free space with the command below, then rerun the build:
+  ```bash
+  rm -rf ~/cloud-computing/.aws-sam ~/cloud-computing/frontend/node_modules ~/.npm ~/.cache ~/.nvm/.cache
+  ```
 - The first `sam deploy` lists what it will create and asks **"Deploy this changeset?"**. Type `y`.
 - When it finishes, the outputs include **`WebsiteUrl`**. That's the app's address, so save it. To see the outputs again:
 ```bash
