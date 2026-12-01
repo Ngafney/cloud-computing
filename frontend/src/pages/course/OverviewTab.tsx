@@ -5,7 +5,7 @@ import { useCourseLectures } from '@/api/queries'
 import type { Course } from '@/api/types'
 import { LectureRow } from '@/components/lecture/LectureRow'
 import { Button, buttonClasses } from '@/components/ui/button'
-import { Badge, Callout, Card, EmptyState, SectionTitle, Skeleton } from '@/components/ui/primitives'
+import { Callout, Card, EmptyState, SectionTitle, Skeleton } from '@/components/ui/primitives'
 import { formatDate } from '@/lib/format'
 import { isActiveStatus, sortByRecent } from '@/lib/lecture'
 
@@ -25,13 +25,11 @@ function SectionLink({
   icon: Icon,
   title,
   text,
-  soon = false,
 }: {
   to: string
   icon: LucideIcon
   title: string
   text: string
-  soon?: boolean
 }) {
   return (
     <li>
@@ -43,7 +41,6 @@ function SectionLink({
         <span className="min-w-0">
           <span className="flex flex-wrap items-center gap-2 text-sm font-semibold text-foreground">
             {title}
-            {soon && <Badge>Coming soon</Badge>}
           </span>
           <span className="mt-0.5 block text-[13px] text-muted-foreground">{text}</span>
         </span>
@@ -145,8 +142,8 @@ export function OverviewTab({ course }: { course: Course }) {
             title="Study Guide"
             text="A structured guide for each lecture: concepts, formulas, examples."
           />
-          <SectionLink to={`${base}/flashcards`} icon={Layers} title="Flashcards" text="Quick review cards." soon />
-          <SectionLink to={`${base}/quiz`} icon={ListChecks} title="Practice Quiz" text="Test yourself." soon />
+          <SectionLink to={`${base}/flashcards`} icon={Layers} title="Flashcards" text="Flip through review cards and mark what you know." />
+          <SectionLink to={`${base}/quiz`} icon={ListChecks} title="Practice Quiz" text="Test yourself with questions at your level." />
           <SectionLink
             to={`${base}/tutor`}
             icon={MessagesSquare}
