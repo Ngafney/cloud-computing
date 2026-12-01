@@ -1,38 +1,54 @@
-import { BookOpenText, FileText, Trash2 } from 'lucide-react'
+import { ChevronRight, FileText, Trash2 } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import type { Lecture } from '@/api/types'
-import { Button, buttonClasses } from '@/components/ui/button'
+import { Button } from '@/components/ui/button'
 import { useUploadForLecture } from '@/features/uploads'
 import { useLiveLecture } from '@/features/useLiveLecture'
+import { cn } from '@/lib/cn'
 import { formatRelative, pluralize } from '@/lib/format'
-import { canOpenViewer, MODE_LABELS } from '@/lib/lecture'
+import { canOpenViewer } from '@/lib/lecture'
+import { lecturePath, type LectureTab } from '@/lib/routes'
 import { LectureStatusBadge, LectureStatusDetail } from './LectureStatus'
 
 type LectureRowProps = {
   lecture: Lecture & { course_name?: string }
-  /** Show which course the lecture belongs to (used on Home and Recent Lectures). */
+  /** Show which course the lecture belongs to (used on Home). */
   showCourse?: boolean
+  /** Shortcuts to the study tools of a finished lecture (used on the course page). */
+  quickLinks?: boolean
   /** When given, a delete button is shown. */
   onDelete?: (lecture: Lecture) => void
 }
 
-/** One lecture in a list, with live status and the actions that make sense for it. */
-export function LectureRow({ lecture: listed, showCourse = false, onDelete }: LectureRowProps) {
+const QUICK_LINKS: { tab: LectureTab; label: string }[] = [
+  { tab: 'guide', label: 'Guide' },
+  { tab: 'flashcards', label: 'Flashcards' },
+  { tab: 'quiz', label: 'Quiz' },
+]
+
+/**
+ * One lecture in a list, with live status. The whole row opens the lecture
+ * (on its Slides tab) as soon as there is something to look at.
+ */
+export function LectureRow({ lecture: listed, showCourse = false, quickLinks = false, onDelete }: LectureRowProps) {
   const lecture = useLiveLecture(listed) ?? listed
   const upload = useUploadForLecture(lecture.lecture_id)
   const viewable = canOpenViewer(lecture)
-  const viewerPath = `/lectures/${lecture.lecture_id}`
+  const ready = lecture.status === 'completed'
 
   const facts = [
     showCourse && lecture.course_name,
-    lecture.original_filename,
-    MODE_LABELS[lecture.processing_mode],
     lecture.slide_count ? pluralize(lecture.slide_count, 'slide') : null,
     `Updated ${formatRelative(lecture.updated_at)}`,
   ].filter(Boolean)
 
   return (
-    <li className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-start sm:gap-4">
+    <li
+      className={cn(
+        'relative flex items-start gap-3 px-4 py-3.5 transition-colors first:rounded-t-xl last:rounded-b-xl sm:gap-4',
+        viewable && 'hover:bg-muted/50',
+      )}
+    >
       <div className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground sm:flex">
         <FileText className="h-[18px] w-[18px]" aria-hidden="true" />
       </div>
@@ -40,9 +56,10 @@ export function LectureRow({ lecture: listed, showCourse = false, onDelete }: Le
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
           {viewable ? (
+            // The link stretches over the whole row, so the row is one big target.
             <Link
-              to={viewerPath}
-              className="min-w-0 truncate rounded text-[15px] font-medium text-foreground hover:underline"
+              to={lecturePath(lecture.lecture_id)}
+              className="min-w-0 truncate rounded text-[15px] font-medium text-foreground after:absolute after:inset-0"
             >
               {lecture.title}
             </Link>
@@ -55,21 +72,21 @@ export function LectureRow({ lecture: listed, showCourse = false, onDelete }: Le
         <LectureStatusDetail lecture={lecture} upload={upload} className="mt-2.5 max-w-xl" />
       </div>
 
-      <div className="flex shrink-0 items-center gap-1.5">
-        {lecture.status === 'completed' && (
-          <Link
-            to={`/courses/${lecture.course_id}/study-guide?lecture=${lecture.lecture_id}`}
-            className={buttonClasses('ghost', 'sm')}
-          >
-            <BookOpenText className="h-4 w-4" aria-hidden="true" />
-            Study guide
-          </Link>
-        )}
-        {viewable && (
-          <Link to={viewerPath} className={buttonClasses('secondary', 'sm')}>
-            Open
-            <span className="sr-only">: {lecture.title}</span>
-          </Link>
+      {/* Above the stretched link, so these stay clickable on their own. */}
+      <div className="relative z-[1] flex shrink-0 items-center gap-0.5 self-center">
+        {quickLinks && ready && (
+          <ul className="mr-1 hidden items-center md:flex" aria-label={`Study tools for ${lecture.title}`}>
+            {QUICK_LINKS.map(({ tab, label }) => (
+              <li key={tab}>
+                <Link
+                  to={lecturePath(lecture.lecture_id, tab)}
+                  className="inline-flex h-7 items-center rounded-md px-2 text-[13px] font-medium text-muted-foreground transition-colors hover:bg-border/70 hover:text-foreground"
+                >
+                  {label}
+                </Link>
+              </li>
+            ))}
+          </ul>
         )}
         {onDelete && (
           <Button
@@ -81,6 +98,9 @@ export function LectureRow({ lecture: listed, showCourse = false, onDelete }: Le
           >
             <Trash2 className="h-4 w-4" aria-hidden="true" />
           </Button>
+        )}
+        {viewable && !onDelete && (
+          <ChevronRight className="pointer-events-none h-4 w-4 text-subtle-foreground" aria-hidden="true" />
         )}
       </div>
     </li>

@@ -2,10 +2,12 @@
  * Helpers for the AI tutor chat. Pure functions (storage is passed in), covered by tutor.test.ts.
  *
  * The conversation lives in the browser only: the server stores none of it
- * (docs/API.md, "AI tutor"). It is kept per course for the current tab, and
- * the last few turns are sent along with each new question.
+ * (docs/API.md, "AI tutor"). Each lecture and each course has its own, kept
+ * for the current browser tab, and the last few turns are sent along with
+ * each new question.
  */
 import type { ChatTurn, ChatUsage, TutorCitation, TutorScope } from '@/api/types'
+import { courseTutorPath, lecturePath } from './routes'
 
 /** Limits from docs/API.md. The server enforces them too. */
 export const MAX_QUESTION_CHARS = 1000
@@ -42,29 +44,26 @@ export const EMPTY_CONVERSATION: Conversation = { messages: [], remaining: null,
 
 /* ---------- Links ---------- */
 
-/** Where a citation chip goes: the lecture viewer, opened at that slide. */
+/** Where a citation chip goes: the lecture's Slides tab, opened at that slide. */
 export function slideLink(lectureId: string, slideNumber: number): string {
-  return `/lectures/${encodeURIComponent(lectureId)}?slide=${Math.max(1, Math.trunc(slideNumber) || 1)}`
+  return lecturePath(lectureId, 'slides', { slide: Math.max(1, Math.trunc(slideNumber) || 1) })
 }
 
-/** The tutor tab of a course, optionally limited to one lecture and with a question typed in already. */
+/**
+ * Where to ask the tutor: a lecture's "Ask tutor" tab when a lecture is given,
+ * otherwise the tutor for the whole course. A question can be typed in already.
+ */
 export function tutorPath(courseId: string, options: { lectureId?: string | null; ask?: string | null } = {}): string {
-  const params = new URLSearchParams()
-  if (options.lectureId) params.set('lecture', options.lectureId)
-  if (options.ask) params.set('ask', options.ask.slice(0, MAX_QUESTION_CHARS))
-  const query = params.toString()
-  return `/courses/${encodeURIComponent(courseId)}/tutor${query ? `?${query}` : ''}`
+  const query = { ask: options.ask ? options.ask.slice(0, MAX_QUESTION_CHARS) : null }
+  return options.lectureId ? lecturePath(options.lectureId, 'tutor', query) : courseTutorPath(courseId, query)
 }
 
-/** Reads what `tutorPath` wrote. */
-export function readTutorParams(params: URLSearchParams): { lectureId: string | null; ask: string } {
-  return {
-    lectureId: params.get('lecture') || null,
-    ask: (params.get('ask') ?? '').slice(0, MAX_QUESTION_CHARS),
-  }
+/** The question that came with a link made by `tutorPath` ("" when there is none). */
+export function readAsk(params: URLSearchParams): string {
+  return (params.get('ask') ?? '').slice(0, MAX_QUESTION_CHARS)
 }
 
-/** The question the lecture viewer's "Ask the tutor about this slide" button types in. */
+/** The question the Slides tab's "Ask about this slide" button types in. */
 export function slideQuestion(slideNumber: number): string {
   return `Explain slide ${Math.max(1, Math.trunc(slideNumber) || 1)} in simpler terms.`
 }
@@ -73,6 +72,14 @@ export function slideQuestion(slideNumber: number): string {
 
 export function scopeFor(courseId: string, lectureId: string | null): TutorScope {
   return lectureId ? { type: 'lecture', lecture_id: lectureId } : { type: 'course', course_id: courseId }
+}
+
+/**
+ * The name a conversation is saved under. A course keeps the name it always
+ * had (its id); a lecture's conversation is separate from its course's.
+ */
+export function conversationKey(scope: TutorScope): string {
+  return scope.type === 'lecture' ? `lecture.${scope.lecture_id}` : scope.course_id
 }
 
 /** Example questions (SPEC section 2.7), worded for the chosen scope. */
@@ -227,10 +234,10 @@ function isMessage(value: unknown): value is TutorMessage {
   )
 }
 
-/** The saved conversation for a course, or an empty one. Never throws. */
-export function loadConversation(courseId: string, store: KeyValueStore | null = sessionStore()): Conversation {
+/** The saved conversation under a `conversationKey`, or an empty one. Never throws. */
+export function loadConversation(key: string, store: KeyValueStore | null = sessionStore()): Conversation {
   try {
-    const raw = store?.getItem(STORAGE_PREFIX + courseId)
+    const raw = store?.getItem(STORAGE_PREFIX + key)
     if (!raw) return EMPTY_CONVERSATION
     const parsed: unknown = JSON.parse(raw)
     if (!parsed || typeof parsed !== 'object') return EMPTY_CONVERSATION
@@ -247,17 +254,17 @@ export function loadConversation(courseId: string, store: KeyValueStore | null =
 
 /** Saves the conversation (the most recent messages only). Never throws: the chat works without storage. */
 export function saveConversation(
-  courseId: string,
+  key: string,
   conversation: Conversation,
   store: KeyValueStore | null = sessionStore(),
 ): void {
   try {
     if (conversation.messages.length === 0 && conversation.remaining === null) {
-      store?.removeItem(STORAGE_PREFIX + courseId)
+      store?.removeItem(STORAGE_PREFIX + key)
       return
     }
     const trimmed = { ...conversation, messages: conversation.messages.slice(-MAX_STORED_MESSAGES) }
-    store?.setItem(STORAGE_PREFIX + courseId, JSON.stringify(trimmed))
+    store?.setItem(STORAGE_PREFIX + key, JSON.stringify(trimmed))
   } catch {
     // Storage is full or blocked: the conversation simply won't survive a reload.
   }

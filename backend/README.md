@@ -309,7 +309,7 @@ study/routes.py      API side
 
 How it runs:
 
-- **The API never calls the model** (it times out after 15 s). `POST /lectures/{id}/flashcards`
+- **The API never generates flashcards or quizzes itself** (a generation call can take longer than the API's 30 s limit). `POST /lectures/{id}/flashcards`
   and `POST /lectures/{id}/quizzes` record the request and invoke the processing function
   asynchronously with `{"type": "flashcards", ...}` or `{"type": "quiz", ..., "quiz_id"}`.
 - **New lectures** get their flashcards inside the `finalize` step, right after the lecture

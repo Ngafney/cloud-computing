@@ -1,28 +1,26 @@
-import { AlertTriangle, ArrowUp, MessagesSquare, Presentation, RotateCcw, Sparkles, UploadCloud } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { AlertTriangle, ArrowUp, MessagesSquare, Presentation, RotateCcw, Sparkles } from 'lucide-react'
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api } from '@/api/client'
 import { errorMessage } from '@/api/errors'
-import { useCourseLectures } from '@/api/queries'
-import type { Course, Lecture } from '@/api/types'
+import type { Lecture, TutorScope } from '@/api/types'
 import { Markdown } from '@/components/Markdown'
-import { Button, buttonClasses } from '@/components/ui/button'
-import { Field, Select, Textarea } from '@/components/ui/form'
-import { Badge, Callout, EmptyState, Skeleton, SkeletonText, Spinner } from '@/components/ui/primitives'
+import { Button } from '@/components/ui/button'
+import { Textarea } from '@/components/ui/form'
+import { Badge, Callout, Spinner } from '@/components/ui/primitives'
 import { cn } from '@/lib/cn'
-import { isActiveStatus } from '@/lib/lecture'
 import {
   citationLabel,
+  conversationKey,
   EMPTY_CONVERSATION,
   historyForRequest,
   loadConversation,
   MAX_QUESTION_CHARS,
   needsLectureNames,
-  readTutorParams,
+  readAsk,
   remainingLabel,
   remainingToday,
   saveConversation,
-  scopeFor,
   slideLink,
   starterPrompts,
   TUTOR_ERROR_TITLES,
@@ -33,8 +31,6 @@ import {
   type TutorErrorKind,
   type TutorMessage,
 } from '@/lib/tutor'
-
-const WHOLE_COURSE = ''
 
 type ChatError = { kind: TutorErrorKind; message: string }
 
@@ -133,29 +129,38 @@ function Thinking() {
   )
 }
 
-/* ---------- The tab ---------- */
+/* ---------- The chat ---------- */
 
-/** Chat with the AI tutor about one lecture or the whole course. Answers cite the slides they come from. */
-export default function TutorTab({ course }: { course: Course }) {
-  const courseId = course.course_id
-  const lectures = useCourseLectures(courseId)
+type TutorChatProps = {
+  /** What the questions are about: one lecture, or a whole course. */
+  scope: TutorScope
+  /** The lecture being asked about. Only used to word the example questions. */
+  lecture?: Pick<Lecture, 'slide_count'>
+  /** A short line under the top row, for example that a lecture is still being processed. */
+  note?: ReactNode
+}
+
+/**
+ * A conversation with the AI tutor about one lecture or a whole course.
+ * Answers cite the slides they come from. A link can bring a question with it
+ * (`?ask=`), which is typed into the box, ready to send.
+ *
+ * Give it a `key` that changes with the scope, so each lecture and course gets its own conversation.
+ */
+export default function TutorChat({ scope, lecture, note }: TutorChatProps) {
+  const storageKey = conversationKey(scope)
+  const aboutLecture = scope.type === 'lecture'
   const [searchParams, setSearchParams] = useSearchParams()
-  // Read once, when the tab opens: a link may bring a lecture and a question with it.
-  const [initial] = useState(() => readTutorParams(searchParams))
-  const [conversation, setConversation] = useState<Conversation>(() => loadConversation(courseId))
-  const [input, setInput] = useState(initial.ask)
+  // Read once, when the chat opens: a link may bring a question with it.
+  const [initialAsk] = useState(() => readAsk(searchParams))
+  const [conversation, setConversation] = useState<Conversation>(() => loadConversation(storageKey))
+  const [input, setInput] = useState(initialAsk)
   const [thinking, setThinking] = useState(false)
   const [error, setError] = useState<ChatError | null>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const endRef = useRef<HTMLDivElement>(null)
   const requestRef = useRef<AbortController | null>(null)
 
-  const all: Lecture[] = lectures.data ?? []
-  const ready = useMemo(() => (lectures.data ?? []).filter((l) => l.status === 'completed'), [lectures.data])
-  const inProgress = all.filter((l) => isActiveStatus(l.status)).length
-  const wantedLecture = searchParams.get('lecture')
-  const selected = ready.find((l) => l.lecture_id === wantedLecture) ?? null
-  const scope = scopeFor(courseId, selected?.lecture_id ?? null)
   const remaining = remainingToday(conversation)
   const outOfQuestions = remaining !== null && remaining <= 0
   const messages = conversation.messages
@@ -174,10 +179,10 @@ export default function TutorTab({ course }: { course: Course }) {
   }, [searchParams, setSearchParams])
 
   useEffect(() => {
-    if (initial.ask) inputRef.current?.focus()
-  }, [initial.ask])
+    if (initialAsk) inputRef.current?.focus()
+  }, [initialAsk])
 
-  useEffect(() => saveConversation(courseId, conversation), [courseId, conversation])
+  useEffect(() => saveConversation(storageKey, conversation), [storageKey, conversation])
   useEffect(() => () => requestRef.current?.abort(), [])
 
   // Keep the newest message in view.
@@ -249,18 +254,6 @@ export default function TutorTab({ course }: { course: Course }) {
     void send(input)
   }
 
-  const chooseScope = (lectureId: string) => {
-    setSearchParams(
-      (previous) => {
-        const params = new URLSearchParams(previous)
-        if (lectureId === WHOLE_COURSE) params.delete('lecture')
-        else params.set('lecture', lectureId)
-        return params
-      },
-      { replace: true },
-    )
-  }
-
   const clear = () => {
     requestRef.current?.abort()
     setError(null)
@@ -269,96 +262,31 @@ export default function TutorTab({ course }: { course: Course }) {
     inputRef.current?.focus()
   }
 
-  if (lectures.isLoading) {
-    return (
-      <div aria-busy="true" aria-label="Loading the tutor">
-        <Skeleton className="h-9 w-72 max-w-full" />
-        <SkeletonText lines={4} className="mt-8" />
-      </div>
-    )
-  }
-
-  if (lectures.isError) {
-    return (
-      <Callout
-        tone="danger"
-        title="We couldn’t load this course’s lectures"
-        action={
-          <Button variant="secondary" size="sm" onClick={() => lectures.refetch()}>
-            Try again
-          </Button>
-        }
-      >
-        {errorMessage(lectures.error)}
-      </Callout>
-    )
-  }
-
-  if (ready.length === 0) {
-    return (
-      <EmptyState
-        icon={MessagesSquare}
-        title={inProgress > 0 ? 'Your lecture is still being processed' : 'Upload a lecture to ask the tutor'}
-        description={
-          inProgress > 0
-            ? 'The tutor answers from your slides, so it needs a finished lecture. This usually takes a minute or two.'
-            : 'The tutor answers questions using your own slides and points to the slide each answer comes from.'
-        }
-        action={
-          <Link to={`/courses/${courseId}/lectures`} className={buttonClasses('primary', 'md')}>
-            <UploadCloud className="h-4 w-4" aria-hidden="true" />
-            {inProgress > 0 ? 'See progress' : 'Upload a lecture'}
-          </Link>
-        }
-      />
-    )
-  }
-
   const tooLong = input.length > MAX_QUESTION_CHARS
-  const prompts = starterPrompts(scope.type, selected?.slide_count ?? null)
+  const prompts = starterPrompts(scope.type, lecture?.slide_count ?? null)
 
   return (
     <div className="mx-auto flex max-w-3xl flex-col">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-        <Field label="Ask about" className="sm:w-96 sm:max-w-full">
-          {(ids) => (
-            <Select {...ids} value={selected?.lecture_id ?? WHOLE_COURSE} onChange={(event) => chooseScope(event.target.value)}>
-              <option value={WHOLE_COURSE}>
-                Whole course ({ready.length} lecture{ready.length === 1 ? '' : 's'})
-              </option>
-              {ready.map((lecture) => (
-                <option key={lecture.lecture_id} value={lecture.lecture_id}>
-                  {lecture.title}
-                </option>
-              ))}
-            </Select>
-          )}
-        </Field>
-        <div className="flex items-center gap-2">
-          <Badge tone={outOfQuestions ? 'danger' : remaining !== null && remaining <= 5 ? 'warning' : 'neutral'}>
-            {remainingLabel(remaining)}
-          </Badge>
-          {messages.length > 0 && (
-            <Button variant="ghost" size="sm" onClick={clear}>
-              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-              New chat
-            </Button>
-          )}
-        </div>
+      <div className="flex min-h-8 items-center justify-between gap-2">
+        <Badge tone={outOfQuestions ? 'danger' : remaining !== null && remaining <= 5 ? 'warning' : 'neutral'}>
+          {remainingLabel(remaining)}
+        </Badge>
+        {messages.length > 0 && (
+          <Button variant="ghost" size="sm" onClick={clear}>
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            New chat
+          </Button>
+        )}
       </div>
-      {inProgress > 0 && (
-        <p className="mt-2 text-[13px] text-muted-foreground">
-          {inProgress} lecture{inProgress === 1 ? ' is' : 's are'} still being processed and can’t be searched yet.
-        </p>
-      )}
+      {note && <p className="mt-2 text-[13px] text-muted-foreground">{note}</p>}
 
       {messages.length === 0 && !thinking ? (
-        <section aria-labelledby="tutor-intro" className="mt-8 rounded-xl border border-dashed border-border-strong/60 px-5 py-8 sm:px-8">
+        <section aria-labelledby="tutor-intro" className="mt-4 rounded-xl border border-dashed border-border-strong/60 px-5 py-8 sm:px-8">
           <div className="flex h-10 w-10 items-center justify-center rounded-full bg-accent-soft text-accent">
             <MessagesSquare className="h-5 w-5" aria-hidden="true" />
           </div>
           <h2 id="tutor-intro" className="mt-4 text-[15px] font-semibold text-foreground">
-            Ask anything about {selected ? 'this lecture' : 'this course'}
+            Ask anything about {aboutLecture ? 'this lecture' : 'this course'}
           </h2>
           <p className="mt-1 max-w-xl text-sm text-muted-foreground">
             The tutor answers from your own slides and shows which slide each answer comes from. If your slides
@@ -380,7 +308,7 @@ export default function TutorTab({ course }: { course: Course }) {
           </ul>
         </section>
       ) : (
-        <ol className="mt-6 space-y-4" role="log" aria-label="Conversation with the tutor">
+        <ol className="mt-4 space-y-4" role="log" aria-label="Conversation with the tutor">
           {messages.map((message) => (
             <MessageBubble key={message.id} message={message} />
           ))}
@@ -418,7 +346,7 @@ export default function TutorTab({ course }: { course: Course }) {
             value={input}
             onChange={(event) => setInput(event.target.value)}
             onKeyDown={onKeyDown}
-            placeholder={selected ? 'Ask about this lecture…' : 'Ask about this course…'}
+            placeholder={aboutLecture ? 'Ask about this lecture…' : 'Ask about this course…'}
             aria-invalid={tooLong}
             aria-describedby="tutor-hint"
             enterKeyHint="send"

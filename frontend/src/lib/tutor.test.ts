@@ -3,13 +3,14 @@ import { ApiError } from '@/api/errors'
 import type { TutorCitation } from '@/api/types'
 import {
   citationLabel,
+  conversationKey,
   EMPTY_CONVERSATION,
   HISTORY_TURN_CHARS,
   historyForRequest,
   loadConversation,
   MAX_QUESTION_CHARS,
   needsLectureNames,
-  readTutorParams,
+  readAsk,
   remainingLabel,
   remainingToday,
   saveConversation,
@@ -57,22 +58,26 @@ describe('slide links', () => {
     expect(slideLink(LECTURE, Number.NaN)).toBe(`/lectures/${LECTURE}?slide=1`)
   })
 
-  it('builds the link from the lecture viewer to the tutor tab and reads it back', () => {
+  it('sends a question about one lecture to the Ask tutor tab of that lecture, and reads it back', () => {
     const path = tutorPath('course-1', { lectureId: LECTURE, ask: slideQuestion(7) })
-    expect(path).toBe(`/courses/course-1/tutor?lecture=${LECTURE}&ask=Explain+slide+7+in+simpler+terms.`)
-    const params = new URLSearchParams(path.split('?')[1])
-    expect(readTutorParams(params)).toEqual({ lectureId: LECTURE, ask: 'Explain slide 7 in simpler terms.' })
+    expect(path).toBe(`/lectures/${LECTURE}/tutor?ask=Explain+slide+7+in+simpler+terms.`)
+    expect(readAsk(new URLSearchParams(path.split('?')[1]))).toBe('Explain slide 7 in simpler terms.')
 
+    expect(tutorPath('course-1', { lectureId: LECTURE })).toBe(`/lectures/${LECTURE}/tutor`)
+    expect(readAsk(new URLSearchParams())).toBe('')
+    expect(slideQuestion(0)).toBe('Explain slide 1 in simpler terms.')
+  })
+
+  it('sends a question about the whole course to the course tutor', () => {
     expect(tutorPath('course-1')).toBe('/courses/course-1/tutor')
     expect(tutorPath('course-1', { lectureId: null, ask: '' })).toBe('/courses/course-1/tutor')
-    expect(readTutorParams(new URLSearchParams())).toEqual({ lectureId: null, ask: '' })
-    expect(slideQuestion(0)).toBe('Explain slide 1 in simpler terms.')
+    expect(tutorPath('course-1', { ask: 'What matters most?' })).toBe('/courses/course-1/tutor?ask=What+matters+most%3F')
   })
 
   it('keeps a prefilled question within the length limit', () => {
     const path = tutorPath('c', { ask: 'x'.repeat(5000) })
-    expect(readTutorParams(new URLSearchParams(path.split('?')[1])).ask).toHaveLength(MAX_QUESTION_CHARS)
-    expect(readTutorParams(new URLSearchParams({ ask: 'y'.repeat(5000) })).ask).toHaveLength(MAX_QUESTION_CHARS)
+    expect(readAsk(new URLSearchParams(path.split('?')[1]))).toHaveLength(MAX_QUESTION_CHARS)
+    expect(readAsk(new URLSearchParams({ ask: 'y'.repeat(5000) }))).toHaveLength(MAX_QUESTION_CHARS)
   })
 })
 
@@ -198,6 +203,20 @@ describe('conversation storage', () => {
     remaining: 29,
     remainingDay: '2026-03-01',
   }
+
+  it('keeps the conversation about a lecture apart from the one about its course', () => {
+    const course = conversationKey({ type: 'course', course_id: 'course-1' })
+    const lecture = conversationKey({ type: 'lecture', lecture_id: LECTURE })
+    const other = conversationKey({ type: 'lecture', lecture_id: OTHER })
+    expect(course).toBe('course-1')
+    expect(new Set([course, lecture, other]).size).toBe(3)
+
+    const store = fakeStore()
+    saveConversation(lecture, conversation, store)
+    expect(loadConversation(lecture, store)).toEqual(conversation)
+    expect(loadConversation(course, store)).toEqual(EMPTY_CONVERSATION)
+    expect(loadConversation(other, store)).toEqual(EMPTY_CONVERSATION)
+  })
 
   it('saves per course and loads the same conversation back', () => {
     const store = fakeStore()

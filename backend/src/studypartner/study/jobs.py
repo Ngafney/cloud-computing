@@ -1,6 +1,6 @@
 """Processing-function side of the study tools: the model work happens here, never in the API.
 
-The API Lambda times out after 15 seconds, so it only records a request and
+Generation can take longer than the API Lambda's 30 s limit, so the API only records a request and
 invokes the processing function asynchronously with one of two messages:
 
     {"type": "flashcards", "user_id", "lecture_id"}

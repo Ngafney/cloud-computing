@@ -1,22 +1,13 @@
 import { Layers, Sparkles } from 'lucide-react'
 import { errorMessage } from '@/api/errors'
 import { useFlashcards, useGenerateFlashcards } from '@/api/studyQueries'
-import type { Course, Lecture } from '@/api/types'
-import { LectureGate } from '@/components/study/LectureGate'
+import type { Lecture } from '@/api/types'
 import { Button } from '@/components/ui/button'
 import { Callout, Card, EmptyState, Progress, Skeleton } from '@/components/ui/primitives'
 import { FlashcardDeck } from './flashcards/FlashcardDeck'
 
-/** Course tab: flashcards for one lecture (SPEC 2.5). Loaded on demand: it renders Markdown and maths. */
-export default function FlashcardsTab({ course }: { course: Course }) {
-  return (
-    <LectureGate course={course} noun="flashcards" icon={Layers}>
-      {(lecture) => <LectureFlashcards lecture={lecture} />}
-    </LectureGate>
-  )
-}
-
-function LectureFlashcards({ lecture }: { lecture: Lecture }) {
+/** Lecture tab: flashcards for a finished lecture (SPEC 2.5). Loaded on demand: it renders Markdown and maths. */
+export default function FlashcardsTab({ lecture }: { lecture: Lecture }) {
   const flashcards = useFlashcards(lecture.lecture_id)
   const generate = useGenerateFlashcards(lecture.lecture_id)
   const data = flashcards.data

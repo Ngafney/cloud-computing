@@ -33,6 +33,8 @@ type ExplanationPaneProps = {
   onRetry: () => void
   /** Jump to another slide. Used by "Builds on slide N". */
   onGoToSlide?: (slideNumber: number) => void
+  /** A small link shown at the top right, next to the slide number ("Ask about this slide"). */
+  action?: ReactNode
 }
 
 const LOW_CONTENT_ICONS: Record<'title' | 'section' | 'filler', LucideIcon> = {
@@ -302,6 +304,7 @@ export function ExplanationPane({
   error,
   onRetry,
   onGoToSlide,
+  action,
 }: ExplanationPaneProps) {
   const processing = isActiveStatus(lecture.status)
   const kind = slideKindOf(slide)
@@ -330,6 +333,7 @@ export function ExplanationPane({
             {slide.processing_method === 'multimodal' ? 'Read as image + text' : 'Read as text only'}
           </Badge>
         )}
+        {action && <div className="ml-auto">{action}</div>}
       </div>
       <h2 className="mt-1 text-xl font-semibold tracking-tight text-foreground">
         {slide?.title || (loading ? 'Loading…' : `Slide ${pageNumber}`)}

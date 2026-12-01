@@ -10,29 +10,33 @@ import { DeleteCourseDialog } from '@/components/course/DeleteCourseDialog'
 import { Button } from '@/components/ui/button'
 import { Callout, Card, EmptyState, PageContainer, PageHeader, Skeleton } from '@/components/ui/primitives'
 import { useDocumentTitle } from '@/lib/hooks'
+import { coursePath } from '@/lib/routes'
 
 export default function CoursesPage() {
-  useDocumentTitle('My Courses')
+  useDocumentTitle('Courses')
   const navigate = useNavigate()
   const courses = useCourses()
   const [searchParams, setSearchParams] = useSearchParams()
   const [editing, setEditing] = useState<Course | null>(null)
   const [deleting, setDeleting] = useState<Course | null>(null)
 
-  // "/courses?new=1" opens the create window (used by the "+" in the sidebar).
+  // "/courses?new=1" opens the create window (used by "New course" in the sidebar).
   const createOpen = searchParams.get('new') === '1'
   const setCreateOpen = (open: boolean) => setSearchParams(open ? { new: '1' } : {}, { replace: true })
 
   return (
     <PageContainer>
       <PageHeader
-        title="My Courses"
+        title="Courses"
         description="Each course holds the lectures for one class."
         actions={
-          <Button onClick={() => setCreateOpen(true)}>
-            <Plus className="h-4 w-4" aria-hidden="true" />
-            New course
-          </Button>
+          // With no courses yet, the empty state below carries the one button.
+          !(courses.isSuccess && courses.data.length === 0) && (
+            <Button onClick={() => setCreateOpen(true)}>
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              New course
+            </Button>
+          )
         }
       />
 
@@ -92,7 +96,7 @@ export default function CoursesPage() {
       <CourseFormDialog
         open={createOpen}
         onClose={() => setCreateOpen(false)}
-        onSaved={(course) => navigate(`/courses/${course.course_id}/lectures`)}
+        onSaved={(course) => navigate(coursePath(course.course_id))}
       />
       <CourseFormDialog open={editing !== null} onClose={() => setEditing(null)} course={editing ?? undefined} />
       <DeleteCourseDialog course={deleting} onClose={() => setDeleting(null)} />
