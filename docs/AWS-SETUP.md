@@ -28,12 +28,15 @@ CloudShell keeps your home folder (`~`) between sessions, so the code stays down
 ```bash
 git clone https://github.com/Ngafney/cloud-computing.git
 cd cloud-computing
-pip3 install --user -r scripts/requirements.txt
+python3 -m venv ~/sp-venv && source ~/sp-venv/bin/activate && pip install -r scripts/requirements.txt
 ```
-On later sessions, update to the latest code instead:
+(`pip3 install --user` fails in CloudShell. The project's own environment, `~/sp-venv`, also keeps these packages away from the SAM tool.)
+
+**At the start of every later session**, turn the environment back on and get the latest code:
 ```bash
-cd ~/cloud-computing && git pull
+source ~/sp-venv/bin/activate && cd ~/cloud-computing && git pull
 ```
+Your prompt starts with `(sp-venv)` when it's on.
 
 ## Step 1: Test the AI on one slide (about $0.001)
 1. Upload a lecture PDF to CloudShell: **Actions → Upload file** (top-right of CloudShell). It lands in `~`.
