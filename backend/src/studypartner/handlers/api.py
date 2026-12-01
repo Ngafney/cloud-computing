@@ -23,6 +23,7 @@ from ..errors import (ApiError, BadRequest, LimitReached, MethodNotAllowed, NotF
                       TransientError)
 from ..repo import S3Repo, empty_metrics
 from ..storage import S3Storage
+from ..study.routes import STUDY_ROUTES, StudyRoutes
 from ..util import error_code, is_valid_id, log_event, new_id, now_iso, where_it_failed
 
 ACTIVE_STATUSES = ("queued", "processing", "generating_study_guide")
@@ -57,6 +58,7 @@ _ROUTES: List[Tuple[str, "re.Pattern[str]", str, bool]] = [
     ("GET", re.compile(r"^/metrics$"), "get_metrics", True),
     ("GET", re.compile(r"^/metrics\.csv$"), "get_metrics_csv", True),
 ]
+_ROUTES.extend(STUDY_ROUTES)        # flashcards and practice quizzes (study/routes.py)
 
 
 # --- response helpers ----------------------------------------------------------
@@ -172,7 +174,7 @@ def _seconds_since(iso_time: Optional[str], now: float) -> float:
     return now - moment.timestamp()
 
 
-class Api:
+class Api(StudyRoutes):
     def __init__(self, cfg: Config, storage: S3Storage, repo: S3Repo, auth: AuthService,
                  clock: Callable[[], float] = time.time):
         self.cfg = cfg

@@ -15,6 +15,9 @@ import { OverviewTab } from './course/OverviewTab'
 
 // Loaded on demand: it brings the Markdown and maths renderer with it.
 const StudyGuideTab = lazy(() => import('./course/StudyGuideTab'))
+// Loaded on demand for the same reason.
+const FlashcardsTab = lazy(() => import('./course/FlashcardsTab'))
+const QuizTab = lazy(() => import('./course/QuizTab'))
 
 const TABS = [
   { slug: 'overview', label: 'Overview' },
@@ -160,7 +163,17 @@ export default function CoursePage() {
             <StudyGuideTab course={course} />
           </Suspense>
         )}
-        {(tab === 'flashcards' || tab === 'quiz' || tab === 'tutor') && (
+        {tab === 'flashcards' && (
+          <Suspense fallback={<SkeletonText lines={6} />}>
+            <FlashcardsTab course={course} />
+          </Suspense>
+        )}
+        {tab === 'quiz' && (
+          <Suspense fallback={<SkeletonText lines={6} />}>
+            <QuizTab course={course} />
+          </Suspense>
+        )}
+        {tab === 'tutor' && (
           <ComingSoonTab feature={tab satisfies ComingSoonFeature} courseId={course.course_id} />
         )}
       </div>

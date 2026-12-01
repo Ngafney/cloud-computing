@@ -14,6 +14,10 @@ Every step is idempotent: slides that already exist in S3 are skipped, and an
 existing study guide is not regenerated. One lecture is worked on by one
 invocation at a time (a short lease in lecture.json), so duplicate events
 cannot double the AI cost.
+
+Flashcards and practice quizzes (study/jobs.py) hook in at two places: the
+cards of a new lecture are made at the end of `finalize`, and the messages
+{"type": "flashcards"} and {"type": "quiz"} are passed on to `Processor.study`.
 """
 from __future__ import annotations
 
@@ -30,6 +34,7 @@ from ..errors import ProcessingError, TransientError
 from ..invoker import LambdaInvoker
 from ..repo import S3Repo
 from ..storage import S3Storage
+from ..study import jobs as study_jobs
 from ..util import error_code, is_valid_id, log_event, ms_between, new_id, now_iso, where_it_failed
 
 RETRIES_MESSAGE = (
@@ -40,6 +45,10 @@ _UNFINISHED = ("awaiting_upload", "queued", "processing", "generating_study_guid
 
 
 class Processor:
+    # Flashcards and practice quizzes (study/jobs.py). None means they are switched off;
+    # `build_processor` switches them on with `study_jobs.StudyJobs.attach`.
+    study: Any = None
+
     def __init__(self, cfg: Config, storage: S3Storage, repo: S3Repo, bedrock: BedrockClient,
                  invoker: Any):
         self.cfg = cfg
@@ -82,6 +91,10 @@ class Processor:
                     continue
                 yield {"type": "start", "user_id": parsed[0], "lecture_id": parsed[1]}
             return
+        study_message = study_jobs.parse_message(event) if self.study is not None else None
+        if study_message is not None:       # {"type": "flashcards" | "quiz", ...}
+            yield study_message
+            return
         kind = event.get("type")
         if kind in ("batch", "finalize") and is_valid_id(event.get("user_id")) \
                 and is_valid_id(event.get("lecture_id")):
@@ -97,6 +110,9 @@ class Processor:
 
     # --- one step, with lease, retries and failure handling -----------------
     def _run(self, message: dict, context: Any) -> None:
+        if message["type"] in study_jobs.JOB_TYPES:     # they never change the lecture's status
+            self.study.run(message, context)
+            return
         user_id, lecture_id, kind = message["user_id"], message["lecture_id"], message["type"]
         stage = f"batch:{message['start']}" if kind == "batch" else kind
         owner = str(getattr(context, "aws_request_id", "") or new_id())
@@ -392,6 +408,8 @@ class Processor:
         )
         if saved is not None:
             self._log_job("lecture_completed", saved, deduplicated=False)
+            if self.study is not None:      # flashcards: a failure here never fails the lecture
+                return self.study.after_lecture_completed(saved, context)
         return None
 
 
@@ -404,8 +422,10 @@ def build_processor(cfg: Optional[Config] = None) -> Processor:
     cfg = cfg or Config.from_env()
     storage = S3Storage(cfg.data_bucket, cfg.region)
     repo = S3Repo(storage)
-    return Processor(cfg, storage, repo, BedrockClient(cfg, repo),
-                     LambdaInvoker(cfg.process_function_name, cfg.region))
+    processor = Processor(cfg, storage, repo, BedrockClient(cfg, repo),
+                          LambdaInvoker(cfg.process_function_name, cfg.region))
+    study_jobs.StudyJobs.attach(processor)
+    return processor
 
 
 def handler(event: Any, context: Any) -> dict:

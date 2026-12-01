@@ -30,8 +30,8 @@ Code for all P0 items is written and tested offline (299 backend + 64 frontend t
 ## P1: if time allows
 | Task | Status | Notes |
 |---|---|---|
-| Interactive flashcards | todo | |
-| Practice quizzes | todo | |
+| Interactive flashcards | built, not deployed | Made after the study guide; older lectures: "Generate flashcards" button. Needs a redeploy (template.yaml changed) |
+| Practice quizzes | built, not deployed | Max 10 new quizzes per user per day; numeric answers are re-computed, written answers are self-graded |
 | Lecture-specific AI tutor | todo | |
 | Course-wide AI tutor | todo | |
 | Semantic retrieval | todo | |

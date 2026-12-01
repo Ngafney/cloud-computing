@@ -148,7 +148,7 @@ def test_roles_are_least_privilege():
     s3_actions = {"s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"}
     log_actions = {"logs:CreateLogStream", "logs:PutLogEvents"}
     assert _actions("WebRole") == log_actions
-    assert _actions("ApiRole") == log_actions | s3_actions
+    assert _actions("ApiRole") == log_actions | s3_actions | {"lambda:InvokeFunction"}   # starts study-tool jobs
     assert _actions("ProcessRole") == log_actions | s3_actions | {"bedrock:InvokeModel", "lambda:InvokeFunction"}
     for role in ROLES:
         for statement in _statements(role):
@@ -193,7 +193,7 @@ def test_api_cors_allows_the_frontend_calls():
     cors = FUNCTIONS["ApiFunction"]["Properties"]["FunctionUrlConfig"]["Cors"]
     assert cors["AllowOrigins"] == [{"Ref": "AllowedOrigin"}]
     assert cors["AllowHeaders"] == ["authorization", "content-type"]
-    assert cors["AllowMethods"] == ["GET", "POST", "PATCH", "DELETE"]
+    assert cors["AllowMethods"] == ["GET", "POST", "PUT", "PATCH", "DELETE"]    # PUT: flashcard progress
     assert all(len(method) <= 6 for method in cors["AllowMethods"])      # Lambda rejects "OPTIONS"
     assert TEMPLATE["Parameters"]["AllowedOrigin"]["Default"] == "*"
 
