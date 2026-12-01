@@ -1,0 +1,10 @@
+# Packaged into the API and processing Lambda functions by `sam build`.
+
+# PDF parsing and rendering. 1.26.0 is the version the tests run against; its
+# Linux wheel (manylinux2014, abi3) works on the python3.11 - python3.13 runtimes.
+PyMuPDF==1.26.0
+
+# AWS SDK. The Lambda runtime has its own copy, but the app depends on S3
+# conditional writes (If-Match / If-None-Match on PutObject), so the version is
+# pinned here instead of trusting whatever the runtime ships.
+boto3==1.44.15

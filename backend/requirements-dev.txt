@@ -1,0 +1,12 @@
+# Everything needed to run the tests locally (Python 3.11+):
+#     python -m venv backend/.venv
+#     backend/.venv/Scripts/python -m pip install -r backend/requirements-dev.txt   (Windows)
+#     backend/.venv/bin/python -m pip install -r backend/requirements-dev.txt       (macOS / Linux)
+-r src/requirements.txt
+
+pytest==9.2.0
+PyYAML==6.0.4            # test_template.py reads template.yaml
+
+# Optional but recommended. Without moto, tests/test_s3_with_moto.py is skipped.
+moto==5.2.6              # cross-checks the S3 code against a fuller S3 emulation
+cfn-lint==1.61.0         # offline template check:  cfn-lint template.yaml

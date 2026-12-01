@@ -1,0 +1,403 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  StudyPartner AI (P0): lecture PDF -> per-slide explanations -> study guide.
+  Three Lambda functions (API, processing, website), one private S3 bucket and
+  Amazon Bedrock. Nothing in this stack has a fixed monthly cost.
+
+# ------------------------------------------------------------------------------
+# WHY IT LOOKS LIKE THIS (lab account constraints, see backend/README.md)
+#   The AWS Academy account blocks API Gateway, DynamoDB, SQS, Cognito and
+#   CloudFront. So:
+#     API Gateway  -> Lambda Function URL (the API function checks sign-in tokens)
+#     DynamoDB     -> small JSON documents in the S3 data bucket
+#     SQS          -> asynchronous Lambda invocations (the processor calls itself)
+#     Cognito      -> e-mail + password sign-in implemented in the API function
+#     CloudFront   -> a small Lambda that serves the built frontend
+#
+# RULES FOR EDITING
+#   * Never add ReservedConcurrentExecutions or provisioned concurrency: the
+#     account's concurrency limit is low and the deployment would fail.
+#   * Never add resources with a fixed cost (EC2, RDS, NAT, OpenSearch, KMS keys).
+#   * The stack name must be lowercase (it is part of the bucket name).
+# ------------------------------------------------------------------------------
+
+Parameters:
+  BedrockModelId:
+    Type: String
+    Default: us.amazon.nova-lite-v1:0
+    Description: Multimodal model (or inference profile) used for slides that are sent as images.
+  TextModelId:
+    Type: String
+    Default: us.amazon.nova-lite-v1:0
+    Description: Model used for text-only slides and for the study guide.
+  PriceInputPer1KTokensUsd:
+    Type: String
+    Default: '0.00006'
+    AllowedPattern: '^[0-9]*\.?[0-9]+$'
+    Description: USD per 1,000 input tokens. Verify on https://aws.amazon.com/bedrock/pricing/
+  PriceOutputPer1KTokensUsd:
+    Type: String
+    Default: '0.00024'
+    AllowedPattern: '^[0-9]*\.?[0-9]+$'
+    Description: USD per 1,000 output tokens. Verify on https://aws.amazon.com/bedrock/pricing/
+  DailyBudgetUsd:
+    Type: Number
+    Default: 2
+    MinValue: 0
+    Description: App-level daily limit on estimated Bedrock spend (UTC day). 0 stops all AI calls.
+  MaxSlidesPerPdf:
+    Type: Number
+    Default: 50
+    MinValue: 1
+    MaxValue: 100
+  MaxPdfMb:
+    Type: Number
+    Default: 25
+    MinValue: 1
+    MaxValue: 100
+  MaxLecturesPerUser:
+    Type: Number
+    Default: 20
+    MinValue: 1
+  SlidesPerBatch:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 25
+    Description: Slides explained per processing invocation.
+  ImageMaxPx:
+    Type: Number
+    Default: 1024
+    MinValue: 256
+    MaxValue: 2048
+    Description: Longest side of the slide image sent to the model (smaller = cheaper).
+  ProcessingMode:
+    Type: String
+    Default: multimodal
+    AllowedValues: [text, multimodal, hybrid]
+    Description: Default mode when an upload does not choose one.
+  AllowedOrigin:
+    Type: String
+    Default: '*'
+    Description: >-
+      Origin allowed to call the API and upload to S3 from a browser. '*' is safe
+      here because sign-in uses bearer tokens (no cookies) and uploads need a presigned URL.
+  ExecutionRoleArn:
+    Type: String
+    Default: ''
+    Description: >-
+      Leave empty to let this stack create least-privilege IAM roles (normal case).
+      If the account cannot create roles, pass the ARN of an existing Lambda role
+      that has the permissions listed in backend/README.md.
+
+Conditions:
+  CreateRole: !Equals [!Ref ExecutionRoleArn, '']
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [x86_64]
+    Environment:
+      Variables:
+        DATA_BUCKET: !Sub ${AWS::StackName}-data-${AWS::AccountId}
+        PROCESS_FUNCTION_NAME: !Sub ${AWS::StackName}-process
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+        TEXT_MODEL_ID: !Ref TextModelId
+        PRICE_INPUT_PER_1K_USD: !Ref PriceInputPer1KTokensUsd
+        PRICE_OUTPUT_PER_1K_USD: !Ref PriceOutputPer1KTokensUsd
+        DAILY_BUDGET_USD: !Ref DailyBudgetUsd
+        MAX_SLIDES_PER_PDF: !Ref MaxSlidesPerPdf
+        MAX_PDF_MB: !Ref MaxPdfMb
+        MAX_LECTURES_PER_USER: !Ref MaxLecturesPerUser
+        SLIDES_PER_BATCH: !Ref SlidesPerBatch
+        IMAGE_MAX_PX: !Ref ImageMaxPx
+        DEFAULT_PROCESSING_MODE: !Ref ProcessingMode
+
+Resources:
+  # ---------------------------------------------------------------- logging --
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-api
+      RetentionInDays: 14
+
+  ProcessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-process
+      RetentionInDays: 14
+
+  WebLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-web
+      RetentionInDays: 14
+
+  # -------------------------------------------------------------- IAM roles --
+  # One small role per function, created only when ExecutionRoleArn is empty.
+  # Bucket and function ARNs are written as strings (not !Ref / !GetAtt) on
+  # purpose: it avoids a circular dependency between the bucket, its upload
+  # notification and the processing function.
+  ApiRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRole
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: api
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ApiLogGroup.Arn
+              - Sid: DataObjects
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub arn:${AWS::Partition}:s3:::${AWS::StackName}-data-${AWS::AccountId}/*
+              - Sid: DataList
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:${AWS::Partition}:s3:::${AWS::StackName}-data-${AWS::AccountId}
+
+  ProcessRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRole
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: process
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ProcessLogGroup.Arn
+              - Sid: DataObjects
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub arn:${AWS::Partition}:s3:::${AWS::StackName}-data-${AWS::AccountId}/*
+              - Sid: DataList
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:${AWS::Partition}:s3:::${AWS::StackName}-data-${AWS::AccountId}
+              # Converse needs bedrock:InvokeModel. A "us." inference profile
+              # routes to several US regions, hence the region wildcard.
+              # If you switch to a non-Nova model, change these two ARNs.
+              - Sid: InvokeNovaModels
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/amazon.nova-*
+                  - !Sub arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/us.amazon.nova-*
+              - Sid: StartNextProcessingStep
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-process
+
+  WebRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRole
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: web
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt WebLogGroup.Arn
+
+  # ------------------------------------------------------------------- API --
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-api
+      Description: StudyPartner API (docs/API.md). Public URL; the code checks the bearer token.
+      CodeUri: backend/src/
+      Handler: studypartner.handlers.api.handler
+      MemorySize: 512
+      Timeout: 15
+      Role: !If [CreateRole, !GetAtt ApiRole.Arn, !Ref ExecutionRoleArn]
+      LoggingConfig:
+        LogGroup: !Ref ApiLogGroup
+      # SAM creates the URL as the resource "ApiFunctionUrl".
+      # Function URLs have no request throttling: the app's own limits apply
+      # (sign-in lockout, upload limits, daily AI budget).
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins: [!Ref AllowedOrigin]
+          AllowHeaders: [authorization, content-type]
+          AllowMethods: [GET, POST, PATCH, DELETE]
+          MaxAge: 600
+
+  # A public Function URL needs BOTH permissions below (AWS rule since Oct 2025).
+  # SAM may add the first one itself; a second copy is harmless.
+  ApiUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: '*'
+      FunctionUrlAuthType: NONE
+
+  ApiUrlInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Action: lambda:InvokeFunction
+      Principal: '*'
+      # Only calls that come through the Function URL are allowed, never direct
+      # Lambda API calls from other AWS accounts. Do not remove this line.
+      InvokedViaFunctionUrl: true
+
+  # ------------------------------------------------------------ processing --
+  ProcessFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-process
+      Description: Turns an uploaded PDF into slide explanations and a study guide.
+      CodeUri: backend/src/
+      Handler: studypartner.handlers.process.handler
+      MemorySize: 2048
+      Timeout: 300
+      Role: !If [CreateRole, !GetAtt ProcessRole.Arn, !Ref ExecutionRoleArn]
+      LoggingConfig:
+        LogGroup: !Ref ProcessLogGroup
+      # Invoked asynchronously (by S3 and by itself). Lambda retries a failed
+      # event twice; the code counts attempts and marks the lecture "failed"
+      # on the third failure, because there is no dead-letter queue (SQS is blocked).
+      # A lecture needs at most about 10 chained invocations, which stays below
+      # Lambda's recursive-loop limit (about 16).
+      EventInvokeConfig:
+        MaximumRetryAttempts: 2
+        MaximumEventAgeInSeconds: 3600
+
+  ProcessUploadPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt ProcessFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub arn:${AWS::Partition}:s3:::${AWS::StackName}-data-${AWS::AccountId}
+
+  # ---------------------------------------------------------------- storage --
+  # Private bucket for everything: PDFs, generated content and the small JSON
+  # "database" documents. Before deleting the stack, empty this bucket.
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: ProcessUploadPermission
+    Properties:
+      BucketName: !Sub ${AWS::StackName}-data-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: [!Ref AllowedOrigin]
+            AllowedMethods: [POST, GET, HEAD]
+            AllowedHeaders: ['*']
+            ExposedHeaders: [ETag]
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+          - Id: ExpireFailedLoginCounters
+            Status: Enabled
+            Prefix: db/loginfail/
+            ExpirationInDays: 1
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt ProcessFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: suffix
+                    Value: original.pdf
+
+  # ---------------------------------------------------------------- website --
+  WebFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-web
+      Description: Serves the built frontend (web/dist) because CloudFront is blocked.
+      CodeUri: web/
+      Handler: app.handler
+      MemorySize: 256
+      Timeout: 10
+      Role: !If [CreateRole, !GetAtt WebRole.Arn, !Ref ExecutionRoleArn]
+      LoggingConfig:
+        LogGroup: !Ref WebLogGroup
+      FunctionUrlConfig:
+        AuthType: NONE
+      Environment:
+        Variables:
+          # Handed to the browser as GET /config.json, so the frontend never
+          # needs to be rebuilt when the API address changes.
+          API_URL: !GetAtt ApiFunctionUrl.FunctionUrl
+
+  WebUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WebFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: '*'
+      FunctionUrlAuthType: NONE
+
+  WebUrlInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WebFunction
+      Action: lambda:InvokeFunction
+      Principal: '*'
+      InvokedViaFunctionUrl: true
+
+Outputs:
+  WebsiteUrl:
+    Description: Open this address in a browser to use StudyPartner AI.
+    Value: !GetAtt WebFunctionUrl.FunctionUrl
+  ApiUrl:
+    Description: Base URL of the API (the website reads it from /config.json).
+    Value: !GetAtt ApiFunctionUrl.FunctionUrl
+  Region:
+    Value: !Ref AWS::Region
+  DataBucketName:
+    Description: Private bucket with PDFs, generated content and the JSON records.
+    Value: !Ref DataBucket
+  ProcessFunctionName:
+    Value: !Ref ProcessFunction

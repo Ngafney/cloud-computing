@@ -1,0 +1,415 @@
+"""Processing Lambda: PDF -> slide explanations -> study guide.
+
+It is invoked asynchronously in three ways (see docs in backend/README.md):
+
+  start     S3 "object created" event for .../original.pdf
+            validate the PDF, reuse earlier results if it is a duplicate,
+            otherwise mark the lecture `processing` and send the first batch.
+  batch     {"type": "batch", "user_id", "lecture_id", "start"}
+            explain a few slides, then send the next batch (or finalize).
+  finalize  {"type": "finalize", "user_id", "lecture_id"}
+            write the study guide and mark the lecture `completed`.
+
+Every step is idempotent: slides that already exist in S3 are skipped, and an
+existing study guide is not regenerated. One lecture is worked on by one
+invocation at a time (a short lease in lecture.json), so duplicate events
+cannot double the AI cost.
+"""
+from __future__ import annotations
+
+import time
+from typing import Any, Dict, Iterator, List, Optional, Set
+from urllib.parse import unquote_plus
+
+from .. import generation
+from .. import pdf as pdf_tools
+from .. import storage as keys
+from ..bedrock import BedrockClient
+from ..config import Config
+from ..errors import ProcessingError, TransientError
+from ..invoker import LambdaInvoker
+from ..repo import S3Repo
+from ..storage import S3Storage
+from ..util import error_code, is_valid_id, log_event, ms_between, new_id, now_iso, where_it_failed
+
+RETRIES_MESSAGE = (
+    "Processing this lecture failed after several attempts. Please delete it and upload it again later."
+)
+MISSING_PDF_MESSAGE = "The uploaded PDF could not be found. Please upload it again."
+_UNFINISHED = ("awaiting_upload", "queued", "processing", "generating_study_guide")
+
+
+class Processor:
+    def __init__(self, cfg: Config, storage: S3Storage, repo: S3Repo, bedrock: BedrockClient,
+                 invoker: Any):
+        self.cfg = cfg
+        self.storage = storage
+        self.repo = repo
+        self.bedrock = bedrock
+        self.invoker = invoker
+
+    # --- entry point ---------------------------------------------------------
+    def handle(self, event: Any, context: Any = None) -> dict:
+        messages = list(self._messages(event))
+        first_error: Optional[BaseException] = None
+        for message in messages:
+            try:
+                self._run(message, context)
+            except Exception as exc:  # finish the other records, then let Lambda retry
+                first_error = first_error or exc
+        if first_error is not None:
+            raise first_error
+        return {"handled": len(messages)}
+
+    def _messages(self, event: Any) -> Iterator[dict]:
+        """Turn the Lambda event into internal messages; anything unexpected is ignored."""
+        if not isinstance(event, dict):
+            log_event("ignored_event", reason="not_an_object")
+            return
+        if event.get("Event") == "s3:TestEvent":
+            log_event("ignored_event", reason="s3_test_event")
+            return
+        if isinstance(event.get("Records"), list):
+            for record in event["Records"]:
+                if not isinstance(record, dict) or record.get("eventSource") != "aws:s3":
+                    continue
+                if not str(record.get("eventName", "")).startswith("ObjectCreated"):
+                    continue
+                key = unquote_plus(str(((record.get("s3") or {}).get("object") or {}).get("key") or ""))
+                parsed = keys.parse_pdf_key(key)
+                if parsed is None:
+                    log_event("ignored_event", reason="not_a_lecture_pdf")
+                    continue
+                yield {"type": "start", "user_id": parsed[0], "lecture_id": parsed[1]}
+            return
+        kind = event.get("type")
+        if kind in ("batch", "finalize") and is_valid_id(event.get("user_id")) \
+                and is_valid_id(event.get("lecture_id")):
+            message = {"type": kind, "user_id": event["user_id"], "lecture_id": event["lecture_id"]}
+            if kind == "batch":
+                try:
+                    message["start"] = max(1, int(event.get("start") or 1))
+                except (TypeError, ValueError):
+                    message["start"] = 1
+            yield message
+            return
+        log_event("ignored_event", reason="unknown_shape")
+
+    # --- one step, with lease, retries and failure handling -----------------
+    def _run(self, message: dict, context: Any) -> None:
+        user_id, lecture_id, kind = message["user_id"], message["lecture_id"], message["type"]
+        stage = f"batch:{message['start']}" if kind == "batch" else kind
+        owner = str(getattr(context, "aws_request_id", "") or new_id())
+        # The lease ends when this invocation must have ended, so a crashed run never blocks a retry.
+        lease_s = self._remaining_ms(context) / 1000.0 + 5.0
+
+        lecture, acquired = self.repo.acquire_lease(user_id, lecture_id, owner, lease_s)
+        if lecture is None:
+            if kind == "start":  # upload finished after the lecture was deleted: remove the orphan
+                self.storage.delete_prefix(keys.lecture_prefix(user_id, lecture_id))
+            log_event("lecture_gone", lecture_id=lecture_id, stage=stage)
+            return
+        if not acquired:
+            log_event("lecture_busy", lecture_id=lecture_id, stage=stage)
+            return
+
+        try:
+            try:
+                if kind == "start":
+                    next_message = self._start(lecture)
+                elif kind == "batch":
+                    next_message = self._batch(lecture, message["start"], context)
+                else:
+                    next_message = self._finalize(lecture, context)
+            finally:
+                # Release BEFORE sending the next step, or that step would find the lecture busy.
+                self.repo.release_lease(user_id, lecture_id, owner)
+            if next_message is not None:
+                self.invoker.send(next_message)
+        except ProcessingError as exc:      # permanent: retrying cannot help
+            self._fail(lecture, exc.user_message, exc.reason, stage)
+        except Exception as exc:            # maybe temporary: let Lambda retry, but not forever
+            attempts = self.repo.bump_attempts(user_id, lecture_id, stage)
+            log_event("stage_error", lecture_id=lecture_id, stage=stage, attempts=attempts,
+                      error=type(exc).__name__, aws_code=error_code(exc), where=where_it_failed(exc))
+            if attempts == 0:
+                return                      # the lecture was deleted meanwhile
+            if attempts >= self.cfg.max_attempts:
+                self._fail(lecture, RETRIES_MESSAGE, "max_attempts", stage)
+                return
+            raise
+
+    def _fail(self, lecture: dict, message: str, reason: str, stage: str) -> None:
+        saved = self.repo.update_lecture(
+            lecture["user_id"], lecture["lecture_id"],
+            {"status": "failed", "error_message": message, "lease": None},
+            expected_status=_UNFINISHED,
+        )
+        if saved is not None:
+            self._log_job("lecture_failed", saved, reason=reason, stage=stage)
+
+    @staticmethod
+    def _log_job(event: str, lecture: dict, **extra: Any) -> None:
+        """One metrics line per job for CloudWatch (SPEC section 13). Numbers and ids only."""
+        log_event(
+            event,
+            lecture_id=lecture.get("lecture_id"),
+            status=lecture.get("status"),
+            processing_mode=lecture.get("processing_mode"),
+            slides=lecture.get("slide_count"),
+            **{**(lecture.get("metrics") or {}), **extra},
+        )
+
+    @staticmethod
+    def _remaining_ms(context: Any) -> int:
+        try:
+            return int(context.get_remaining_time_in_millis())
+        except Exception:
+            return 300_000
+
+    def _deadline(self, context: Any) -> float:
+        """time.monotonic() value after which model retries must stop."""
+        return time.monotonic() + max(5.0, self._remaining_ms(context) / 1000.0 - 20.0)
+
+    def _done_slides(self, user_id: str, lecture_id: str) -> Set[int]:
+        numbers = set()
+        for key in self.storage.list_keys(keys.slides_prefix(user_id, lecture_id)):
+            number = keys.slide_number_from_key(key)
+            if number is not None:
+                numbers.add(number)
+        return numbers
+
+    # --- step 1: start -------------------------------------------------------
+    def _start(self, lecture: dict) -> Optional[dict]:
+        user_id, lecture_id = lecture["user_id"], lecture["lecture_id"]
+        status = lecture.get("status")
+        first_batch = {"type": "batch", "user_id": user_id, "lecture_id": lecture_id, "start": 1}
+        if status in ("completed", "failed", "generating_study_guide"):
+            return None
+        if status == "processing" and lecture.get("slide_count"):
+            # A duplicate upload event, or a retry of this step: restart the chain.
+            # It is cheap because finished slides are skipped.
+            return first_batch
+
+        data = self.storage.get_bytes(keys.pdf_key(user_id, lecture_id))
+        if data is None:
+            raise ProcessingError(MISSING_PDF_MESSAGE, reason="pdf_missing")
+        document = pdf_tools.validate_pdf(data, self.cfg.max_pdf_bytes, self.cfg.max_slides_per_pdf)
+        slide_count = document.page_count
+        document.close()
+        file_hash = pdf_tools.sha256_hex(data)
+        mode = lecture.get("processing_mode") or self.cfg.default_processing_mode
+        model_label = self.cfg.model_label(mode)
+        started_at = lecture.get("started_at") or now_iso()
+
+        source = self._find_duplicate(lecture, file_hash, mode, model_label, slide_count)
+        if source is not None and self._copy_results(source, lecture, slide_count):
+            completed_at = now_iso()
+            source_metrics = source.get("metrics") or {}
+
+            def as_copy(doc: dict) -> None:
+                metrics = doc.setdefault("metrics", {})
+                metrics["text_slides"] = int(source_metrics.get("text_slides") or 0)
+                metrics["multimodal_slides"] = int(source_metrics.get("multimodal_slides") or 0)
+                metrics["model_id"] = model_label
+                metrics["deduplicated_from"] = source["lecture_id"]
+                metrics["processing_ms"] = ms_between(started_at, completed_at)
+
+            saved = self.repo.update_lecture(
+                user_id, lecture_id,
+                {"status": "completed", "slide_count": slide_count, "processed_slides": slide_count,
+                 "file_hash": file_hash, "started_at": started_at, "completed_at": completed_at,
+                 "error_message": None,
+                 "guide_generated_at": source.get("guide_generated_at") or completed_at,
+                 "guide_model_id": source.get("guide_model_id") or self.cfg.text_model_id},
+                expected_status=("awaiting_upload", "queued", "processing"), mutate=as_copy,
+            )
+            if saved is not None:
+                self._log_job("lecture_completed", saved, deduplicated=True)
+            return None
+
+        def set_model(doc: dict) -> None:
+            doc.setdefault("metrics", {})["model_id"] = model_label
+
+        saved = self.repo.update_lecture(
+            user_id, lecture_id,
+            {"status": "processing", "slide_count": slide_count, "file_hash": file_hash,
+             "started_at": started_at, "error_message": None},
+            expected_status=("awaiting_upload", "queued", "processing"), mutate=set_model,
+        )
+        if saved is None:
+            return None
+        log_event("lecture_started", lecture_id=lecture_id, slides=slide_count, processing_mode=mode,
+                  model_id=model_label, pdf_bytes=len(data))
+        return first_batch
+
+    def _find_duplicate(self, lecture: dict, file_hash: str, mode: str, model_label: str,
+                        slide_count: int) -> Optional[dict]:
+        """An earlier COMPLETED lecture of the same user with the same file and configuration."""
+        matches = [
+            other for other in self.repo.list_lectures(lecture["user_id"])
+            if other.get("lecture_id") != lecture["lecture_id"]
+            and other.get("status") == "completed"
+            and other.get("file_hash") == file_hash
+            and other.get("processing_mode") == mode
+            and (other.get("metrics") or {}).get("model_id") == model_label
+            and other.get("slide_count") == slide_count
+        ]
+        matches.sort(key=lambda other: other.get("completed_at") or "", reverse=True)
+        return matches[0] if matches else None
+
+    def _copy_results(self, source: dict, target: dict, slide_count: int) -> bool:
+        """Copy slide explanations and the study guide. False if the source is incomplete."""
+        user_id = target["user_id"]
+        source_id, target_id = source["lecture_id"], target["lecture_id"]
+        numbers = sorted(self._done_slides(user_id, source_id))
+        if numbers != list(range(1, slide_count + 1)):
+            return False
+        if not self.storage.exists(keys.guide_key(user_id, source_id)):
+            return False
+        for number in numbers:
+            self.storage.copy(keys.slide_key(user_id, source_id, number),
+                              keys.slide_key(user_id, target_id, number))
+        self.storage.copy(keys.guide_key(user_id, source_id), keys.guide_key(user_id, target_id))
+        return True
+
+    # --- step 2: one batch of slides ----------------------------------------
+    def _batch(self, lecture: dict, start: int, context: Any) -> Optional[dict]:
+        user_id, lecture_id = lecture["user_id"], lecture["lecture_id"]
+        slide_count = int(lecture.get("slide_count") or 0)
+        if lecture.get("status") != "processing" or slide_count < 1:
+            return None
+        data = self.storage.get_bytes(keys.pdf_key(user_id, lecture_id))
+        if data is None:
+            raise ProcessingError(MISSING_PDF_MESSAGE, reason="pdf_missing")
+        mode = lecture.get("processing_mode") or self.cfg.default_processing_mode
+        done = self._done_slides(user_id, lecture_id)
+        end = min(slide_count, start + self.cfg.batch_size_for(slide_count) - 1)
+        processed_here = 0
+        number = start
+
+        document = pdf_tools.open_pdf(data)
+        try:
+            if document.page_count < slide_count:
+                raise ProcessingError(
+                    "The uploaded PDF changed while it was being processed. Please upload it again.",
+                    reason="pdf_changed",
+                )
+            while number <= end:
+                if number in done:
+                    number += 1
+                    continue
+                # Not enough time left for another model call: hand the rest over.
+                if processed_here and self._remaining_ms(context) < self.cfg.min_remaining_ms:
+                    break
+                slide, stats = generation.explain_slide(
+                    self.bedrock, self.cfg, page=document[number - 1], slide_number=number,
+                    total_slides=slide_count, lecture_title=lecture.get("title") or "",
+                    processing_mode=mode, user_id=user_id, lecture_id=lecture_id,
+                    deadline=self._deadline(context),
+                )
+                self.storage.put_json(keys.slide_key(user_id, lecture_id, number), slide)
+                done.add(number)
+                processed_here += 1
+                counter = "multimodal_slides" if slide["processing_method"] == "multimodal" else "text_slides"
+
+                def count(doc: dict, counter: str = counter) -> None:
+                    metrics = doc.setdefault("metrics", {})
+                    metrics[counter] = int(metrics.get(counter) or 0) + 1
+
+                saved = self.repo.update_lecture(
+                    user_id, lecture_id, {"processed_slides": len(done)}, mutate=count)
+                log_event("slide_processed", lecture_id=lecture_id, **stats)
+                if saved is None:           # the lecture was deleted while we worked
+                    self.storage.delete_prefix(keys.lecture_prefix(user_id, lecture_id))
+                    return None
+                if saved.get("status") != "processing":
+                    return None
+                number += 1
+        finally:
+            document.close()
+
+        while number <= slide_count and number in done:
+            number += 1
+        log_event("batch_done", lecture_id=lecture_id, start=start, processed=processed_here,
+                  done=len(done), slides=slide_count)
+        if number <= slide_count:
+            return {"type": "batch", "user_id": user_id, "lecture_id": lecture_id, "start": number}
+        return {"type": "finalize", "user_id": user_id, "lecture_id": lecture_id}
+
+    # --- step 3: study guide -------------------------------------------------
+    def _finalize(self, lecture: dict, context: Any) -> Optional[dict]:
+        user_id, lecture_id = lecture["user_id"], lecture["lecture_id"]
+        slide_count = int(lecture.get("slide_count") or 0)
+        if lecture.get("status") not in ("processing", "generating_study_guide") or slide_count < 1:
+            return None
+        done = self._done_slides(user_id, lecture_id)
+        missing = [n for n in range(1, slide_count + 1) if n not in done]
+        if missing:  # never complete a lecture with holes: go back and fill them
+            log_event("finalize_found_missing_slides", lecture_id=lecture_id, missing=len(missing))
+            return {"type": "batch", "user_id": user_id, "lecture_id": lecture_id, "start": missing[0]}
+
+        if lecture.get("status") == "processing":
+            moved = self.repo.update_lecture(
+                user_id, lecture_id,
+                {"status": "generating_study_guide", "processed_slides": slide_count},
+                expected_status=("processing",),
+            )
+            if moved is None:   # deleted or marked failed a moment ago: do not pay for a guide
+                return None
+        slides: List[Dict[str, Any]] = self.storage.get_json_many(
+            keys.slide_key(user_id, lecture_id, n) for n in range(1, slide_count + 1))
+        if any(not isinstance(slide, dict) for slide in slides):
+            raise TransientError("a slide explanation could not be read")
+
+        guide_key = keys.guide_key(user_id, lecture_id)
+        generated_at = lecture.get("guide_generated_at")
+        guide_model = lecture.get("guide_model_id")
+        if not self.storage.exists(guide_key):
+            markdown, stats = generation.write_study_guide(
+                self.bedrock, self.cfg, lecture_title=lecture.get("title") or "", slides=slides,
+                user_id=user_id, lecture_id=lecture_id, deadline=self._deadline(context),
+            )
+            self.storage.put_text(guide_key, markdown)
+            generated_at, guide_model = now_iso(), self.cfg.text_model_id
+            log_event("study_guide_written", lecture_id=lecture_id, chars=len(markdown), **stats)
+
+        multimodal = sum(1 for slide in slides if slide.get("processing_method") == "multimodal")
+        completed_at = now_iso()
+
+        def finish(doc: dict) -> None:
+            metrics = doc.setdefault("metrics", {})
+            metrics["multimodal_slides"] = multimodal
+            metrics["text_slides"] = slide_count - multimodal
+            metrics["processing_ms"] = ms_between(doc.get("started_at"), completed_at)
+
+        saved = self.repo.update_lecture(
+            user_id, lecture_id,
+            {"status": "completed", "completed_at": completed_at, "processed_slides": slide_count,
+             "error_message": None, "guide_generated_at": generated_at or completed_at,
+             "guide_model_id": guide_model or self.cfg.text_model_id},
+            expected_status=("processing", "generating_study_guide"), mutate=finish,
+        )
+        if saved is not None:
+            self._log_job("lecture_completed", saved, deduplicated=False)
+        return None
+
+
+# --- Lambda wiring -----------------------------------------------------------
+
+_processor: Optional[Processor] = None
+
+
+def build_processor(cfg: Optional[Config] = None) -> Processor:
+    cfg = cfg or Config.from_env()
+    storage = S3Storage(cfg.data_bucket, cfg.region)
+    repo = S3Repo(storage)
+    return Processor(cfg, storage, repo, BedrockClient(cfg, repo),
+                     LambdaInvoker(cfg.process_function_name, cfg.region))
+
+
+def handler(event: Any, context: Any) -> dict:
+    global _processor
+    if _processor is None:
+        _processor = build_processor()
+    return _processor.handle(event, context)

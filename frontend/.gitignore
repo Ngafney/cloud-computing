@@ -1,0 +1,8 @@
+node_modules/
+dist/
+# Copied from node_modules/pdfjs-dist by scripts/copy-pdfjs-assets.mjs
+public/pdfjs/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example

@@ -11,19 +11,19 @@ To tick a box, edit this file on GitHub and change `[ ]` to `[x]`.
 - [ ] Install the **Codex/ChatGPT** GitHub app on your account, with access to `cloud-computing`, so the Codex users can see the repo
 - [ ] Decide whether the repo goes back to **private** once everyone has access (it's public for now)
 
-### AWS setup (SPEC.md §20): needed before any building
-- [ ] Choose an AWS region that has Bedrock with Nova Lite and Titan Embeddings V2 (e.g. `us-east-1`)
-- [ ] Turn on Bedrock model access for **Amazon Nova Lite** and **Titan Text Embeddings V2**
-- [ ] Create an **AWS Budget** with email alerts at $5, $10 and $15
-- [ ] Check whether Cognito is allowed on the account (SPEC.md §17)
-- [ ] Install the AWS CLI and AWS SAM CLI on your computer (needed to deploy)
-- [ ] Run the first single-slide test with Claude's help, and record the tokens, latency and cost in PROGRESS.md
+### AWS setup: follow [docs/AWS-SETUP.md](docs/AWS-SETUP.md) (everything runs in CloudShell)
+- [x] Region `us-east-1`; Nova Lite works in Bedrock
+- [x] Checked which services the lab allows (no budgets, Cognito, DynamoDB, SQS, API Gateway or CloudFront)
+- [ ] Single-slide AI test (Step 1); record the tokens, latency and cost in PROGRESS.md
+- [ ] Deploy (Step 2) and save the `WebsiteUrl`
+- [ ] Create a login for each teammate (Step 3) and send each their password privately
+- [ ] Test the pipeline with a 5-slide PDF (Step 4), then in the website
 
 ### Ongoing
-- [ ] Review and merge pull requests
-- [ ] Deploy after merges that change the backend or infrastructure
-- [ ] Log AWS spending weekly in PROGRESS.md
-- [ ] **When the project is finished:** delete all AWS resources (see the cleanup instructions, to be written)
+- [ ] Merge pull requests (or check teammates' merges)
+- [ ] Redeploy after merges (see "Updating" in docs/AWS-SETUP.md)
+- [ ] Log the lab's "Used $X of $75" in PROGRESS.md each week
+- [ ] **When the project is finished:** shut everything down (end of docs/AWS-SETUP.md)
 
 ## Every teammate
 - [ ] Accept the GitHub invite (check your email or https://github.com/notifications)
