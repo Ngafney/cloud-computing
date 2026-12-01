@@ -1,45 +1,71 @@
 # Progress tracker
 
 Check this file before starting work, and update it in your pull request.
-Status values: `todo` · `in progress (name)` · `done`
+Status values: `todo` · `in progress (name)` · `built, not deployed` · `live, not verified` · `done`
 
-## Setup (SPEC.md §20): do this first
+*Last updated: 2026-12-01. Tests: 940 backend (pytest) + 192 frontend (vitest), all passing.*
+
+## Setup (SPEC.md §20)
 | Task | Status | Notes |
 |---|---|---|
 | Verify AWS account permissions | done | Lab blocks API Gateway, DynamoDB, SQS, Cognito, CloudFront (see docs/AWS-SETUP.md) |
-| Confirm Bedrock access to Nova Lite | done | `us.amazon.nova-lite-v1:0` works from CloudShell |
-| Budget alert | n/a | Lab has no Budgets; watch "Used $X of $75" + app's $2/day limit |
-| Single-slide multimodal inference test (tokens + latency) | done | 2026-11-30, Nova Lite, multimodal, title slide (1024 px JPEG): **2,596 in / 304 out tokens, 2,620 ms, ≈$0.00023** |
-| Minimal end-to-end pipeline for a 5-slide PDF | todo | Owner: deploy, then `scripts/try_pipeline.py` |
+| Confirm Bedrock access | done | Nova Lite `us.amazon.nova-lite-v1:0` and Titan Embeddings V2 both work from CloudShell |
+| Budget alert | n/a | Lab has no Budgets; watch "Used $X of $75" + the app's $2/day AI limit |
+| Single-slide multimodal inference test | done | 2026-11-30, Nova Lite, multimodal, title slide (1024 px JPEG): **2,596 in / 304 out tokens, 2,620 ms, ≈$0.00023** |
+| First deploy | done | 2026-12-01, stack `studypartner` in us-east-1 |
+| End-to-end pipeline measured | todo | Run `scripts/try_pipeline.py` on a 5-slide PDF and record its cost and time here |
 
 ## P0: required MVP
-Code for all P0 items is written and tested offline (299 backend + 64 frontend tests). Each row becomes "done" only after it is verified on the deployed app.
 | Task | Status | Notes |
 |---|---|---|
-| Course dashboard | built, not deployed | |
-| PDF upload (presigned S3 URL) | built, not deployed | |
-| Async slide processing (S3 → Lambda, self-chaining batches) | built, not deployed | SQS blocked, see backend/README.md |
-| Multimodal Bedrock inference | built, not deployed | text / multimodal / hybrid modes |
-| Slide-by-slide explanations | built, not deployed | |
-| Comprehensive study guide | built, not deployed | |
-| Original PDF viewer | built, not deployed | |
-| Persistent generated content | built, not deployed | + duplicate-upload reuse |
-| Basic access protection | built, not deployed | own login (Cognito blocked) |
-| Cost and latency logging | built, not deployed | Settings → metrics table + CSV |
+| Course dashboard | done | used on the live site |
+| PDF upload (presigned S3 URL) | done | |
+| Async slide processing (S3 → Lambda, self-chaining batches) | done | SQS blocked, see backend/README.md |
+| Multimodal Bedrock inference | done | text / multimodal / hybrid modes |
+| Slide-by-slide explanations | done | 47-slide "Serverless" deck processed |
+| Comprehensive study guide | done | |
+| Original PDF viewer | done | |
+| Persistent generated content | done | + duplicate-upload reuse |
+| Basic access protection | done | own login (Cognito blocked) |
+| Cost and latency logging | done | Settings → metrics table + CSV |
+
+## Improvements from user testing
+| Task | Status | Notes |
+|---|---|---|
+| Skip title / section / filler slides (no AI call) | built, not deployed | merged in PR #5 |
+| Animation builds: explain only what's new | built, not deployed | compares text + a tiny image of each slide (PR #5) |
+| Shorter, proportional explanations | built, not deployed | PR #5. Only new uploads use the new prompts |
+| False "Part of this slide was hard to read" warning | built, not deployed | PR #7. Also fixes already-processed slides |
 
 ## P1: if time allows
 | Task | Status | Notes |
 |---|---|---|
-| Interactive flashcards | built, not deployed | Made after the study guide; older lectures: "Generate flashcards" button. Needs a redeploy (template.yaml changed) |
-| Practice quizzes | built, not deployed | Max 10 new quizzes per user per day; numeric answers are re-computed, written answers are self-graded |
+| Interactive flashcards | built, not deployed | Made after the study guide; older lectures get a "Generate flashcards" button |
+| Practice quizzes | built, not deployed | Max 10 new quizzes per user per day; numeric answers re-computed in Python; written answers self-graded |
 | Lecture-specific AI tutor | built, not deployed | `POST /chat`, 30 questions/day, citations checked (docs/API.md) |
 | Course-wide AI tutor | built, not deployed | searches every completed lecture of the course |
-| Semantic retrieval | built, not deployed | Titan Embeddings V2 (works in the lab) + cosine in Python, keyword fallback. The similarity threshold still needs tuning on real lectures |
+| Semantic retrieval | built, not deployed | Titan Embeddings V2 + cosine in Python, keyword fallback. Similarity threshold needs tuning on real lectures |
 | Hybrid processing | built, not deployed | heuristic needs the §13 experiment |
-| Processing performance comparison | todo | |
-| Study material export | todo | |
+| Processing performance comparison (§13 experiment) | todo | Needs the 3 test PDFs (see TODO.md). Run each in text / multimodal / hybrid, export the CSV, score quality by hand |
+| Study material export | todo | e.g. download the study guide as Markdown/PDF and the flashcards as CSV |
+| Tutor usage table on the Settings page | todo | numbers already in `GET /metrics` and the CSV |
+
+## Case-study deliverables (SPEC.md §18)
+| Deliverable | Status | Notes |
+|---|---|---|
+| Source code + reproducible deploy (SAM) | done | this repo, `template.yaml`, `docs/AWS-SETUP.md` |
+| README with setup and deploy instructions | done | `docs/AWS-SETUP.md`, `backend/README.md`, `frontend/README.md` |
+| Environment variable template | done | `.env.example`, `frontend/.env.example` |
+| Cleanup instructions | done | end of `docs/AWS-SETUP.md` |
+| Architecture diagram of the deployed system | todo | |
+| AWS service inventory | todo | the "AWS Academy constraints" table in backend/README.md is a start |
+| Cost and latency measurements | todo | from the metrics CSV after real use |
+| Processing-mode comparison results (§13) | todo | |
+| Scaling to 10,000 users estimate (§14) | todo | based on measured costs |
+| Known limitations and future work | todo | |
+| List of AI coding tools used | todo | Claude Code (Opus 5.5, with Fable 5.2 subagents); add Codex if teammates use it |
 
 ## AWS spend log
-| Date | Amount so far | Notes |
+| Date | Lab "Used" counter | Notes |
 |---|---:|---|
-| | $0.00 | |
+| 2026-11-30 | $20.70 of $75 | before this project started (earlier labs) |
