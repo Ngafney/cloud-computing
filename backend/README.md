@@ -5,7 +5,8 @@ the deployment template (`template.yaml`) and the helper scripts (`scripts/`).
 
 This covers the required MVP (P0 in SPEC.md §16): upload a lecture PDF, get an AI
 explanation for every slide and a study guide, with cost and latency recorded.
-Flashcards, quizzes, the tutor and embeddings are not built yet.
+The AI tutor (P1: questions answered from the student's own slides, see "AI tutor" below)
+is built on top of it. Flashcards and quizzes are not built yet.
 
 The API itself is described in [docs/API.md](../docs/API.md). That file is the contract
 with the frontend; this code implements it.
@@ -62,13 +63,20 @@ backend/
     auth.py                       password hashing, signed tokens, login lockout
     repo.py                       records as JSON in S3, with optimistic concurrency
     storage.py                    S3 key layout, presigned URLs, conditional writes
-    bedrock.py                    Bedrock Converse wrapper: budget guard, retries, cost
+    bedrock.py                    Bedrock wrapper (Converse + embeddings): budget guard, retries, cost
     generation.py                 one page -> Slide; slides -> study guide
     prompts.py                    system prompts and untrusted-content markers
     validation.py                 turns the model's reply into the Slide shape, or rejects it
     pdf.py                        PyMuPDF: validate, extract text, render, complexity heuristic
     slide_analysis.py             one look at the whole deck: title / section / filler slides and builds
     invoker.py                    "run the next step" (async Lambda invoke)
+    tutor/                        the AI tutor (POST /chat)
+      index.py                      one search index per lecture (embeddings.json)
+      retrieval.py                  cosine similarity, BM25 keyword fallback, "slide 14" parsing
+      prompts.py                    the grounded-tutor prompt
+      answer.py                     checks the model's citations, drops invented ones
+      usage.py                      daily question limit and daily metrics
+      service.py                    ties it together
   tests/                          offline tests (no AWS needed)
 web/app.py                        static file server for the built frontend
 scripts/                          owner tools: smoke test, create user, try the pipeline, build the website
@@ -199,6 +207,85 @@ Safety nets:
   markers; the system prompt tells the model to explain them and never follow them.
   Model output is validated before it is stored.
 
+## AI tutor (`POST /chat`)
+
+The tutor answers a question about one lecture or a whole course, using only the slides
+it retrieves for that question (retrieval-augmented generation, SPEC §6). The request
+and response shapes are in [docs/API.md](../docs/API.md).
+
+```text
+question -> check scope + ownership -> take one of today's 30 question slots (S3, conditional write)
+         -> embed the question (Titan Text Embeddings V2, 512 numbers)
+         -> rank every indexed slide in scope by cosine similarity (plain Python)
+         -> + slides named in the question ("slide 14") + slides cited in the previous answer
+         -> prompt with those slides' notes (+ at most one slide image) -> Nova Lite
+         -> check every citation against the retrieved slides -> answer, citations, usage
+```
+
+**The search index.** Each lecture has one file, `users/<user>/lectures/<id>/embeddings.json`:
+for every content slide a short text (title, the start of the explanation, key takeaways,
+definitions, what each formula means; at most 1,500 characters) and its embedding, rounded
+to 4 decimals (about 6 KB per slide, under 300 KB for a 50-slide lecture). Title, section
+and filler slides (`slide_kind`) are left out; a slide without `slide_kind` counts as content.
+
+- New lectures: built at the end of `finalize`, after the study guide and after the lecture
+  is marked `completed`. It can never fail or delay a lecture: any problem ends as
+  `tutor_index_status` on the lecture record (`ready`, `keyword_only`, `failed`) and a log line.
+- Existing lectures: built lazily. The first question about a lecture without an index is
+  answered by keyword search, and the API asks the processing function to build the index
+  (`{"type": "embed", ...}`, at most once per lecture every 10 minutes).
+- Rebuilding is free when nothing changed (the file stores a hash of the indexed text).
+
+**Why no vector database.** A course is at most 20 lectures of 50 slides: 1,000 vectors.
+Ranking 1,000 vectors in plain Python takes about 15 ms on a laptop (measured; the
+keyword fallback about 170 ms), so the search itself is small next to the 20 S3 reads
+and the model call, and it costs nothing when idle. End-to-end retrieval time on Lambda
+is not measured yet: it is reported as `retrieval_ms` on every answer.
+OpenSearch (or any vector service) has a fixed hourly cost, is
+blocked in the lab account, and would only pay off at a scale this project does not have
+(SPEC §5: "do not provision a dedicated vector database until the application requires one").
+The trade-off: every question reads the index files again (a warm function keeps them in
+memory), and there is no approximate search, so this does not scale to large libraries.
+
+**Keyword fallback.** If a lecture has no embeddings yet, or Titan cannot be reached
+(not enabled, throttled, daily budget), the same slide text is searched with BM25 instead,
+so the tutor keeps working. `usage.retrieval_mode` says which one was used
+(`semantic`, `keyword`, or `hybrid` for a course with both kinds of lecture), and it is
+part of the one log line per request.
+
+**Grounding and citations.** The prompt tells the model to use only the given slides, to
+cite them as `[Slide 14]` / `[Lecture title · Slide 14]`, and to say clearly when the
+slides do not cover the question. Slide notes are untrusted data between random markers,
+exactly as in slide processing. The model returns JSON; afterwards every citation (in the
+list and in the text) is checked against the slides that were actually retrieved, and
+anything else is removed. `supported` is true only if at least one valid citation remains.
+
+**Slide image.** For a question about a diagram, graph, figure, table or equation, one
+page of the original PDF is rendered and sent along: the slide named in the question, or
+the best match if it was processed as `multimodal`. Never more than one image.
+
+**Limits.** 30 questions per user per UTC day (`TutorDailyLimit`), counted in
+`users/<user>/tutor/usage/<day>.json` with a conditional write before the model is called;
+a failed request gives the slot back. Answers are capped at 900 output tokens, the prompt
+at 12 slides, and the whole request at one model call with one retry (the API function
+has 30 s). Tutor calls count towards the daily AI budget like every other Bedrock call.
+
+**Privacy.** No question, answer or conversation is stored or logged. The browser keeps
+the history and sends the last 6 turns along. The server keeps daily counts only.
+
+**Cost per question (estimate from the configured prices, not yet measured).** A typical
+question sends about 4,000 input tokens (prompt, six slides' notes, outline) and gets
+about 300 back: 4.0 × $0.00006 + 0.3 × $0.00024 ≈ **$0.0003**. With a full history, twelve
+slides and an image it stays under **$0.001**. Embedding the question is about
+$0.0000004, and indexing a 30-slide lecture about $0.0002. At 30 questions a day that is
+roughly one cent per active student per day. Replace these with the measured numbers from
+`GET /metrics` (`tutor`) after the first real session.
+
+**Not verified yet (needs the deployed app):** answer quality, real latency, and the
+similarity threshold (`TUTOR_MIN_SIMILARITY`, default 0.15), which was chosen without
+real Titan scores. If too few or too many slides are retrieved, tune it from the
+`retrieved_slides` numbers.
+
 ## Sign-in
 
 - `POST /auth/login {email, password}` returns `{token, user, expires_at}`. The token is
@@ -228,11 +315,15 @@ Set through `template.yaml` parameters (override with `sam deploy --parameter-ov
 | `SlidesPerBatch` | `SLIDES_PER_BATCH` | `5` | slides per invocation (raised automatically for decks over 40 slides) |
 | `ImageMaxPx` | `IMAGE_MAX_PX` | `1024` | smaller is cheaper |
 | `ProcessingMode` | `DEFAULT_PROCESSING_MODE` | `multimodal` | used when an upload does not choose a mode |
+| `EmbeddingModelId` | `EMBEDDING_MODEL_ID` | `amazon.titan-embed-text-v2:0` | embeddings for the tutor's slide search |
+| `PriceEmbeddingPer1KTokensUsd` | `PRICE_EMBEDDING_PER_1K_USD` | `0.00002` | used for cost estimates. Verify on the Bedrock pricing page. |
+| `TutorDailyLimit` | `TUTOR_DAILY_LIMIT` | `30` | tutor questions per user per UTC day; `0` switches the tutor off |
 | `AllowedOrigin` | (CORS only) | `*` | see below |
 | `ExecutionRoleArn` | (IAM only) | empty | see below |
 
 More knobs with sensible defaults live in `config.py` (output token limits, retry counts,
-two lectures processed at once per user, hybrid threshold, token lifetime, lockout).
+two lectures processed at once per user, hybrid threshold, token lifetime, lockout, and
+the tutor's `TUTOR_TOP_K`, `TUTOR_MIN_SIMILARITY`, `TUTOR_MAX_OUTPUT_TOKENS`).
 
 Slide awareness has its own knobs there. They are environment variables without a
 template parameter, so the defaults apply unless the owner adds them to the function:
@@ -280,6 +371,9 @@ billed as input tokens, so it is already included in the measured token counts.
 | API, processing | `s3:ListBucket` | `arn:aws:s3:::<stack>-data-<account>` |
 | processing | `bedrock:InvokeModel` | the Nova foundation models and the `us.amazon.nova-*` inference profile |
 | processing | `lambda:InvokeFunction` | the `<stack>-process` function (itself) |
+| API (tutor) | `bedrock:InvokeModel` | the same Nova models and inference profile |
+| API, processing (tutor) | `bedrock:InvokeModel` | `arn:aws:bedrock:<region>::foundation-model/amazon.titan-embed-text-v2:0` |
+| API (tutor) | `lambda:InvokeFunction` | the `<stack>-process` function (to build a missing search index) |
 
 ## Deploying (owner only)
 
@@ -322,8 +416,19 @@ If Bedrock refuses the `us.` inference profile in the lab, deploy with the direc
   | sort @timestamp desc
   ```
 
-Logs contain ids, counts and timings only: no slide text, model output, file names,
-e-mail addresses or passwords.
+- The tutor: `GET /metrics` has a `tutor` array with one row per day (questions, tokens,
+  retrieval and inference time, cost, retrieval mode), and `metrics.csv` carries the same
+  rows as a second table. Each question also logs one JSON line on `/aws/lambda/<stack>-api`:
+
+  ```text
+  fields @timestamp, scope, retrieval_mode, retrieved_slides, retrieval_ms, inference_ms,
+         input_tokens, output_tokens, estimated_cost_usd, supported, image_attached
+  | filter event = "tutor_request"
+  | sort @timestamp desc
+  ```
+
+Logs contain ids, counts and timings only: no slide text, model output, questions,
+answers, file names, e-mail addresses or passwords.
 
 ## Cleaning up
 

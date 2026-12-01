@@ -23,6 +23,7 @@ from ..errors import (ApiError, BadRequest, LimitReached, MethodNotAllowed, NotF
                       TransientError)
 from ..repo import S3Repo, empty_metrics
 from ..storage import S3Storage
+from ..tutor.usage import TUTOR_METRIC_COLUMNS, TutorUsage
 from ..util import error_code, is_valid_id, log_event, new_id, now_iso, where_it_failed
 from ..validation import with_slide_defaults
 
@@ -56,6 +57,7 @@ _ROUTES: List[Tuple[str, "re.Pattern[str]", str, bool]] = [
     ("GET", re.compile(rf"^/lectures/{_ID}/slides$"), "list_slides", True),
     ("GET", re.compile(rf"^/lectures/{_ID}/slides/(\d{{1,4}})$"), "get_slide", True),
     ("GET", re.compile(rf"^/lectures/{_ID}/study-guide$"), "get_study_guide", True),
+    ("POST", re.compile(r"^/chat$"), "chat", True),
     ("GET", re.compile(r"^/metrics$"), "get_metrics", True),
     ("GET", re.compile(r"^/metrics\.csv$"), "get_metrics_csv", True),
 ]
@@ -178,12 +180,13 @@ def _seconds_since(iso_time: Optional[str], now: float) -> float:
 
 class Api:
     def __init__(self, cfg: Config, storage: S3Storage, repo: S3Repo, auth: AuthService,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, tutor: Any = None):
         self.cfg = cfg
         self.storage = storage
         self.repo = repo
         self.auth = auth
         self._clock = clock
+        self.tutor = tutor      # the AI tutor (tutor/service.py); built on first use when not given
 
     # --- entry point ---------------------------------------------------------
     def handle(self, event: dict) -> dict:
@@ -467,14 +470,26 @@ class Api:
         self.storage.delete_prefix(keys.lecture_prefix(identity["user_id"], lecture_id))
         return _no_content()
 
+    # --- AI tutor ------------------------------------------------------------
+    def chat(self, identity: dict, event: dict) -> dict:
+        body = self._body(event)
+        if self.tutor is None:      # most requests never need Bedrock: create its clients only now
+            from ..tutor.service import build_tutor
+
+            self.tutor = build_tutor(self.cfg, self.storage, self.repo)
+        return _json(200, self.tutor.chat(identity["user_id"], body))
+
     # --- metrics -------------------------------------------------------------
+    def _tutor_rows(self, identity: dict) -> List[dict]:
+        return TutorUsage(self.repo).daily_rows(identity["user_id"])
+
     def _metric_rows(self, identity: dict) -> List[dict]:
         lectures = sorted(self.repo.list_lectures(identity["user_id"]),
                           key=lambda l: l.get("created_at") or "", reverse=True)
         return [metrics_row(l) for l in lectures]
 
     def get_metrics(self, identity: dict, event: dict) -> dict:
-        return _json(200, {"lectures": self._metric_rows(identity)})
+        return _json(200, {"lectures": self._metric_rows(identity), "tutor": self._tutor_rows(identity)})
 
     def get_metrics_csv(self, identity: dict, event: dict) -> dict:
         buffer = io.StringIO()
@@ -482,6 +497,12 @@ class Api:
         writer.writerow(METRIC_COLUMNS)
         for row in self._metric_rows(identity):
             writer.writerow([_csv_cell(row.get(column)) for column in METRIC_COLUMNS])
+        tutor_rows = self._tutor_rows(identity)
+        if tutor_rows:      # a second table after a blank line: the AI tutor's daily totals
+            writer.writerow([])
+            writer.writerow(["tutor_" + column if column == "day" else column for column in TUTOR_METRIC_COLUMNS])
+            for row in tutor_rows:
+                writer.writerow([_csv_cell(row.get(column)) for column in TUTOR_METRIC_COLUMNS])
         return {
             "statusCode": 200,
             "headers": {

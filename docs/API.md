@@ -102,14 +102,87 @@ Before any AI call the backend looks at the whole deck once and gives every slid
 | GET | `/lectures/{lecture_id}/slides/{n}` | – | `Slide` (404 if not processed yet) |
 | GET | `/lectures/{lecture_id}/study-guide` | – | `{ markdown, generated_at, model_id }` (404 until completed) |
 | DELETE | `/lectures/{lecture_id}` | – | 204. Deletes the record and all S3 objects |
-| GET | `/metrics` | – | `{ lectures: (LectureMetrics & {lecture_id, title, status, slide_count, processing_mode})[] }` |
-| GET | `/metrics.csv` | – | the same data as `text/csv` |
+| POST | `/chat` | `ChatRequest` | `ChatResponse`: the AI tutor, see below |
+| GET | `/metrics` | – | `{ lectures: (LectureMetrics & {lecture_id, title, status, slide_count, processing_mode})[], tutor: TutorDailyMetrics[] }` |
+| GET | `/metrics.csv` | – | the same data as `text/csv`. If the tutor has been used, a second table (`tutor_day,questions,...`) follows after a blank line |
 
 ### Upload flow
 1. `POST /lectures/upload`. The server rejects files over 25 MB (413), non-`.pdf` filenames (400), and more than 20 lectures per user (429).
 2. The browser sends the file to `upload.url` as `multipart/form-data`: every entry of `upload.fields` first, then `file` last. S3 enforces the size limit and `Content-Type: application/pdf`.
 3. The S3 upload event starts processing automatically. The client polls `GET /lectures/{id}/status` every 3 s until the status is `completed` or `failed`.
 4. While the status is `processing`, `GET /lectures/{id}/slides` already returns the slides that are done.
+
+### AI tutor
+
+`POST /chat` answers one question from the student's own slides and says which slides the answer comes from. It runs inside the API request and is expected to take a few seconds (the API function's limit is 30 s).
+
+```ts
+type ChatRequest = {
+  question: string;                // 1 to 1,000 characters
+  scope: { type: "lecture"; lecture_id: string }   // one lecture (must be "completed")
+       | { type: "course"; course_id: string };    // every completed lecture of the course (the newest 20)
+  history?: ChatTurn[];            // earlier turns, oldest first. The server keeps the last 6 and trims each to 1,200 characters
+};
+
+type ChatTurn = {
+  role: "user" | "assistant";
+  content: string;
+  citations?: { lecture_id: string; slide_number: number }[];  // optional, assistant turns: echo the citations of that answer
+};
+
+type ChatResponse = {
+  answer: string;                  // Markdown + LaTeX, with citations inline: "[Slide 14]" or "[Markov Chains · Slide 14]"
+  citations: { lecture_id: string; lecture_title: string; slide_number: number }[];
+  supported: boolean;              // false = not backed by the student's slides
+  usage: {
+    input_tokens: number; output_tokens: number;   // the chat model
+    embedding_tokens: number;      // embedding the question (0 with keyword retrieval)
+    retrieval_ms: number;          // finding the slides (and rendering the slide image, if one was sent)
+    inference_ms: number;          // the chat model's answer
+    estimated_cost_usd: number;    // chat model + embedding
+    retrieval_mode: "semantic" | "keyword" | "hybrid";
+    retrieved_slides: number;      // slides given to the model
+    image_attached: boolean;       // the original slide image was sent too
+  };
+  remaining_today: number;         // questions left today for this user
+};
+
+type TutorDailyMetrics = {         // one row per UTC day with at least one answer, newest first
+  day: string;                     // "2026-12-01"
+  questions: number;
+  input_tokens: number; output_tokens: number; embedding_tokens: number;
+  retrieved_slides: number;
+  retrieval_ms: number; inference_ms: number;       // totals
+  avg_retrieval_ms: number; avg_inference_ms: number;
+  estimated_cost_usd: number; avg_cost_usd: number;
+  semantic: number; keyword: number; hybrid: number; // questions per retrieval mode
+  images: number;                  // answers that used a slide image
+  unsupported: number;             // answers with supported = false
+};
+```
+
+How it behaves:
+
+- **Grounded.** The model only gets the slides retrieved for this question: up to 6 by similarity, plus every slide the question names ("slide 14", "slides 3-5", "lecture 2 slide 4"), plus the slides cited in the previous answer (for follow-ups). At most 12 slides in total.
+- **Citations are checked.** Every entry of `citations`, and every `[Slide N]` marker in `answer`, refers to a slide that was retrieved for this question. Anything else the model cites is removed before the answer is returned.
+- **`supported`** is `true` only when the model says the answer is backed by the slides **and** at least one valid citation remains. When it is `false`, the answer says so in its first sentence; general knowledge, if any, follows a line starting with `**Not from your lecture materials:**`. The same label marks examples the tutor made up itself inside a supported answer.
+- **`retrieval_mode`.** `semantic` = slide embeddings (Amazon Titan Text Embeddings V2) and cosine similarity. `keyword` = a BM25 keyword search over the same slide text, used when a lecture has no embeddings yet or the embedding model cannot be reached. `hybrid` = a course question where some lectures were searched one way and some the other. A lecture without a search index gets one built in the background on its first question.
+- **Slide image.** For a question about a diagram, graph, figure, table or equation, the original slide is rendered from the PDF and sent to the model as well: the slide the question names, or else the best match if it was processed as `multimodal`. Never more than one image.
+- **Limit.** 30 questions per user per UTC day (`TutorDailyLimit`). A question that fails on our side does not count. `remaining_today` is the number left after this answer.
+- **Privacy.** Conversations are not stored. The browser keeps the history and sends it along; the server keeps only counts, timings and costs per day (`TutorDailyMetrics`).
+
+Errors of `POST /chat`:
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `validation_error` | no question, more than 1,000 characters, a malformed `scope` or `history` |
+| 404 | `not_found` | the lecture or course does not exist or belongs to someone else |
+| 409 | `lecture_not_ready` | the lecture is not `completed` yet |
+| 409 | `tutor_not_ready` | the course has no completed lecture |
+| 429 | `tutor_limit_reached` | today's questions are used up (resets at midnight UTC) |
+| 429 | `ai_budget_reached` | the project's daily AI budget is used up |
+| 503 | `try_again` | the model was busy or its answer was unusable: ask again |
+| 503 | `tutor_unavailable` | the chat model cannot be used (the owner must check Bedrock access) |
 
 ### Other error codes the frontend may see
 | Status | Codes |
@@ -129,6 +202,8 @@ users/{user_id}/lectures/{lecture_id}/original.pdf   the upload
 users/{user_id}/lectures/{lecture_id}/slides/007.json (a Slide; processed_slides = number of these)
 users/{user_id}/lectures/{lecture_id}/analysis.json  slide kinds and builds, made once when processing starts
 users/{user_id}/lectures/{lecture_id}/study_guide.md
+users/{user_id}/lectures/{lecture_id}/embeddings.json  AI tutor search index: {model_id, dims, items: [{slide_number, title, text_for_retrieval, vector}]}
+users/{user_id}/tutor/usage/{yyyy-mm-dd}.json          AI tutor: questions asked that day and totals (no questions or answers)
 db/users/{email}.json          sign-in profile (password hash)
 db/config/auth_secret.json     token signing secret
 db/loginfail/{email}.json      failed sign-in counter (expires after 1 day)

@@ -33,6 +33,7 @@ from ..errors import ProcessingError, TransientError
 from ..invoker import LambdaInvoker
 from ..repo import S3Repo
 from ..storage import S3Storage
+from ..tutor import index as tutor_index
 from ..util import error_code, is_valid_id, log_event, ms_between, new_id, now_iso, where_it_failed
 
 RETRIES_MESSAGE = (
@@ -88,7 +89,7 @@ class Processor:
                 yield {"type": "start", "user_id": parsed[0], "lecture_id": parsed[1]}
             return
         kind = event.get("type")
-        if kind in ("batch", "finalize") and is_valid_id(event.get("user_id")) \
+        if kind in ("batch", "finalize", "embed") and is_valid_id(event.get("user_id")) \
                 and is_valid_id(event.get("lecture_id")):
             message = {"type": kind, "user_id": event["user_id"], "lecture_id": event["lecture_id"]}
             if kind == "batch":
@@ -103,6 +104,10 @@ class Processor:
     # --- one step, with lease, retries and failure handling -----------------
     def _run(self, message: dict, context: Any) -> None:
         user_id, lecture_id, kind = message["user_id"], message["lecture_id"], message["type"]
+        if kind == "embed":     # the AI tutor's search index for an existing lecture; never changes its status
+            tutor_index.build_index_safely(self.storage, self.repo, self.bedrock, self.cfg, user_id, lecture_id,
+                                           deadline=self._deadline(context))
+            return
         stage = f"batch:{message['start']}" if kind == "batch" else kind
         owner = str(getattr(context, "aws_request_id", "") or new_id())
         # The lease ends when this invocation must have ended, so a crashed run never blocks a retry.
@@ -462,6 +467,9 @@ class Processor:
         )
         if saved is not None:
             self._log_job("lecture_completed", saved, deduplicated=False)
+            # The AI tutor's search index. Best effort: the lecture is completed and stays completed.
+            tutor_index.build_index_safely(self.storage, self.repo, self.bedrock, self.cfg, user_id, lecture_id,
+                                           slides=slides, deadline=self._deadline(context))
         return None
 
 

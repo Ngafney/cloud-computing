@@ -6,9 +6,13 @@ Every model call in the app goes through `BedrockClient.converse`, which:
   3. returns the text plus token usage and latency,
   4. adds tokens, latency, retries and estimated cost to the lecture's metrics
      and to the daily spend counter.
+
+Embeddings for the AI tutor go through `BedrockClient.embed_texts` (InvokeModel),
+with the same spend guard, retries and cost accounting.
 """
 from __future__ import annotations
 
+import json
 import random
 import time
 from dataclasses import dataclass
@@ -209,3 +213,96 @@ class BedrockClient:
     def count_retry(self, user_id: Optional[str], lecture_id: Optional[str]) -> None:
         """Count one application-level retry (e.g. the model returned invalid JSON)."""
         self._record(user_id, lecture_id, retries=1)
+
+    # --- embeddings (AI tutor retrieval) -------------------------------------
+    def embed_texts(self, texts: List[str], *, model_id: Optional[str] = None,
+                    dimensions: Optional[int] = None,
+                    deadline: Optional[float] = None) -> "EmbeddingResult":
+        """Embed each text with Amazon Titan Text Embeddings V2 (InvokeModel).
+
+        Same rules as `converse`: the daily spend guard is checked first,
+        throttling / 5xx / timeouts are retried with backoff, and the estimated
+        cost is added to the daily spend counter. The guard is read once and the
+        cost written once for the whole list, so indexing a 50-slide lecture
+        does not cost 150 extra S3 requests.
+
+        Embedding usage is NOT added to a lecture's processing metrics: those
+        describe the explanation model. Callers store the numbers themselves.
+        """
+        model_id = model_id or self._cfg.embedding_model_id
+        dimensions = int(dimensions or self._cfg.embedding_dimensions)
+        if self._guard is not None:
+            self._guard.check()
+        vectors: List[List[float]] = []
+        input_tokens = latency_ms = retries = 0
+        try:
+            for text in texts:
+                body = json.dumps({"inputText": text, "dimensions": dimensions, "normalize": True})
+                payload, call_ms, call_retries = self._invoke_embedding(model_id, body, deadline)
+                vector = payload.get("embedding")
+                if not isinstance(vector, list) or not vector:
+                    raise ProcessingError(MODEL_REQUEST_MESSAGE, reason="bedrock_empty_embedding")
+                vectors.append([float(value) for value in vector])
+                counted = payload.get("inputTextTokenCount")
+                # No count in the reply: assume about 4 characters per token rather than "free".
+                input_tokens += int(counted) if counted else max(1, (len(text) + 3) // 4)
+                latency_ms += call_ms
+                retries += call_retries
+        finally:
+            cost = estimate_embedding_cost(input_tokens, self._cfg)
+            if self._guard is not None and cost > 0:
+                try:        # already paid for: never lose the vectors over a bookkeeping error
+                    self._guard.record(cost)
+                except Exception as exc:
+                    log_event("usage_record_failed", error=type(exc).__name__,
+                              input_tokens=input_tokens, cost_usd=cost)
+        return EmbeddingResult(vectors=vectors, input_tokens=input_tokens, latency_ms=latency_ms,
+                               retries=retries, cost_usd=cost, model_id=model_id,
+                               dimensions=dimensions)
+
+    def _invoke_embedding(self, model_id: str, body: str, deadline: Optional[float]) -> tuple:
+        """One InvokeModel call with bounded retries. Returns (payload, latency_ms, retries)."""
+        retries = 0
+        while True:
+            if not self._has_time_for_an_attempt(deadline):
+                raise TransientError("not enough time left in this invocation for a model call")
+            started = time.perf_counter()
+            try:
+                response = self._runtime().invoke_model(
+                    modelId=model_id, body=body, contentType="application/json",
+                    accept="application/json")
+                raw = response.get("body")
+                payload = json.loads(raw.read() if hasattr(raw, "read") else raw)
+                return payload, int((time.perf_counter() - started) * 1000), retries
+            except Exception as exc:
+                code = error_code(exc)
+                if code in PERMANENT_CODES:
+                    log_event("bedrock_error", code=code, model_id=model_id, retryable=False)
+                    message = MODEL_REQUEST_MESSAGE if code == "ValidationException" else MODEL_ACCESS_MESSAGE
+                    raise ProcessingError(message, reason=f"bedrock_{code}") from exc
+                if not is_retryable(exc):
+                    raise
+                wait = self._backoff_seconds(retries)
+                if retries >= self._cfg.bedrock_max_retries \
+                        or not self._has_time_for_an_attempt(deadline, wait):
+                    log_event("bedrock_error", code=code or type(exc).__name__, model_id=model_id,
+                              retryable=True, retries=retries)
+                    raise TransientError(f"Bedrock call failed after {retries} retries") from exc
+                retries += 1
+                self._sleep(wait)
+
+
+@dataclass(frozen=True)
+class EmbeddingResult:
+    vectors: List[List[float]]
+    input_tokens: int
+    latency_ms: int
+    retries: int
+    cost_usd: float
+    model_id: str
+    dimensions: int
+
+
+def estimate_embedding_cost(input_tokens: int, cfg: Config) -> float:
+    """Estimated USD cost of embedding `input_tokens` tokens (embeddings have no output tokens)."""
+    return round((input_tokens / 1000.0) * cfg.price_embedding_per_1k_usd, 8)

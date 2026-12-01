@@ -152,7 +152,6 @@ export function OverviewTab({ course }: { course: Course }) {
             icon={MessagesSquare}
             title="AI Tutor"
             text="Ask questions about your slides."
-            soon
           />
         </ul>
       </section>

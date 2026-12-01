@@ -32,9 +32,9 @@ Code for all P0 items is written and tested offline (299 backend + 64 frontend t
 |---|---|---|
 | Interactive flashcards | todo | |
 | Practice quizzes | todo | |
-| Lecture-specific AI tutor | todo | |
-| Course-wide AI tutor | todo | |
-| Semantic retrieval | todo | |
+| Lecture-specific AI tutor | built, not deployed | `POST /chat`, 30 questions/day, citations checked (docs/API.md) |
+| Course-wide AI tutor | built, not deployed | searches every completed lecture of the course |
+| Semantic retrieval | built, not deployed | Titan Embeddings V2 (works in the lab) + cosine in Python, keyword fallback. The similarity threshold still needs tuning on real lectures |
 | Hybrid processing | built, not deployed | heuristic needs the §13 experiment |
 | Processing performance comparison | todo | |
 | Study material export | todo | |
