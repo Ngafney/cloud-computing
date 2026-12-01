@@ -33,6 +33,28 @@ describe('HTTP layer', () => {
     expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer token-123')
   })
 
+  it('renames a lecture with PATCH /lectures/{id} and returns the updated lecture', async () => {
+    const saved = { lecture_id: 'lec 1', course_id: 'c1', title: 'CH 2: Bayes', status: 'queued', queue_position: 3 }
+    fetchMock.mockResolvedValue(jsonResponse(saved))
+    await expect(api.renameLecture('lec 1', 'CH 2: Bayes')).resolves.toEqual(saved)
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(String(url)).toMatch(/\/lectures\/lec%201$/)
+    expect(init?.method).toBe('PATCH')
+    expect(JSON.parse(String(init?.body))).toEqual({ title: 'CH 2: Bayes' })
+    expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer token-123')
+
+    fetchMock.mockResolvedValue(
+      jsonResponse({ error: { code: 'validation_error', message: "'title' is required." } }, 400),
+    )
+    await expect(api.renameLecture('lec 1', '  ')).rejects.toMatchObject({
+      status: 400,
+      code: 'validation_error',
+      message: "'title' is required.",
+    })
+    fetchMock.mockResolvedValue(jsonResponse({ error: { code: 'not_found', message: 'Lecture not found.' } }, 404))
+    await expect(api.renameLecture('someone-elses', 'Mine')).rejects.toMatchObject({ status: 404 })
+  })
+
   it('logs in without a token and sends the credentials as JSON', async () => {
     const reply = { token: 't', user: { user_id: 'u', email: 'a@b.c' }, expires_at: '2099-01-01T00:00:00Z' }
     fetchMock.mockResolvedValue(jsonResponse(reply))

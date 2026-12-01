@@ -4,7 +4,8 @@
  */
 import { QueryClient, useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useMemo } from 'react'
-import { sortByRecent } from '@/lib/lecture'
+import { STATUS_POLL_MS } from '@/config'
+import { sortByRecent, sortByTitle } from '@/lib/lecture'
 import { api } from './client'
 import { ApiError, isNotFound } from './errors'
 import type { Course, CreateCourseBody, Lecture, StudyGuide, UpdateCourseBody } from './types'
@@ -93,11 +94,25 @@ export function useDeleteCourse() {
 
 /* ---------- Lectures ---------- */
 
+/** A course's lectures in alphabetical order, numbers counted as numbers ("CH 2" before "CH 10"). */
+const inTitleOrder = (lectures: Lecture[]) => sortByTitle(lectures)
+
+/**
+ * While a lecture waits in line, the whole list is asked for again every few
+ * seconds: one request keeps every row's place in line up to date, and it is
+ * also what lets the backend start the next lecture when a slot is free.
+ */
+function pollWhileQueued(lectures: Lecture[] | undefined): number | false {
+  return lectures?.some((lecture) => lecture.status === 'queued') ? STATUS_POLL_MS : false
+}
+
 export function useCourseLectures(courseId: string | undefined) {
   return useQuery({
     queryKey: queryKeys.lectures(courseId ?? ''),
     queryFn: ({ signal }) => api.listLectures(courseId!, signal),
     enabled: !!courseId,
+    select: inTitleOrder,
+    refetchInterval: (query) => pollWhileQueued(query.state.data),
   })
 }
 
@@ -114,6 +129,7 @@ export function useAllLectures() {
     queries: (courseList ?? []).map((course) => ({
       queryKey: queryKeys.lectures(course.course_id),
       queryFn: ({ signal }: { signal: AbortSignal }) => api.listLectures(course.course_id, signal),
+      refetchInterval: (query: { state: { data?: Lecture[] } }) => pollWhileQueued(query.state.data),
     })),
   })
 
@@ -146,6 +162,26 @@ export function useLecture(lectureId: string | undefined) {
     queryKey: queryKeys.lecture(lectureId ?? ''),
     queryFn: ({ signal }) => api.getLecture(lectureId!, signal),
     enabled: !!lectureId,
+  })
+}
+
+/** Renames a lecture. Its course list is alphabetical, so the row may move. */
+export function useRenameLecture() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ lecture, title }: { lecture: Pick<Lecture, 'lecture_id' | 'course_id'>; title: string }) =>
+      api.renameLecture(lecture.lecture_id, title),
+    onSuccess: (saved) => {
+      // Only the title is taken from the answer: progress shown on screen may be newer than it.
+      const renamed = (lecture: Lecture): Lecture =>
+        lecture.lecture_id === saved.lecture_id
+          ? { ...lecture, title: saved.title, updated_at: saved.updated_at }
+          : lecture
+      queryClient.setQueryData<Lecture>(queryKeys.lecture(saved.lecture_id), (old) => (old ? renamed(old) : old))
+      queryClient.setQueryData<Lecture[]>(queryKeys.lectures(saved.course_id), (old) => old?.map(renamed))
+      void queryClient.invalidateQueries({ queryKey: queryKeys.lectures(saved.course_id) })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.metrics })
+    },
   })
 }
 

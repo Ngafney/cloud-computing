@@ -1,16 +1,19 @@
-import { ChevronRight, SearchX } from 'lucide-react'
+import { ChevronRight, MoreHorizontal, Pencil, SearchX, Trash2 } from 'lucide-react'
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
-import { Link, Navigate, NavLink, useLocation, useParams } from 'react-router-dom'
+import { Link, Navigate, NavLink, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { errorMessage, isNotFound } from '@/api/errors'
 import { useCourse, useLecture } from '@/api/queries'
+import { DeleteLectureDialog } from '@/components/lecture/DeleteLectureDialog'
 import { LectureStatusBadge } from '@/components/lecture/LectureStatus'
+import { RenameLectureDialog } from '@/components/lecture/RenameLectureDialog'
 import { Button, buttonClasses } from '@/components/ui/button'
+import { Menu } from '@/components/ui/menu'
 import { Callout, EmptyState, PageContainer, Progress, Skeleton, SkeletonText, Spinner } from '@/components/ui/primitives'
 import { useUploadForLecture } from '@/features/uploads'
 import { useLiveLecture } from '@/features/useLiveLecture'
 import { cn } from '@/lib/cn'
 import { useDocumentTitle, useElementWidth } from '@/lib/hooks'
-import { isActiveStatus, progressLabel, progressPercent } from '@/lib/lecture'
+import { isActiveStatus, progressLabel, progressPercent, queueSentence } from '@/lib/lecture'
 import { coursePath, LECTURE_TABS, lecturePath, lectureTabFromParam, type LectureTab } from '@/lib/routes'
 import { LectureNotReady } from './lecture/LectureNotReady'
 
@@ -49,9 +52,12 @@ export default function LecturePage() {
 }
 
 function LectureView({ lectureId, tab }: { lectureId: string; tab: LectureTab }) {
+  const navigate = useNavigate()
   const lectureQuery = useLecture(lectureId)
   const lecture = useLiveLecture(lectureQuery.data)
   const upload = useUploadForLecture(lectureId)
+  const [renaming, setRenaming] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const { course } = useCourse(lecture?.course_id)
   const [frameRef, frameWidth] = useElementWidth()
   // Where the Slides tab was left, so coming back from another tab returns to the same slide.
@@ -116,6 +122,8 @@ function LectureView({ lectureId, tab }: { lectureId: string; tab: LectureTab })
 
   const processing = isActiveStatus(lecture.status)
   const ready = lecture.status === 'completed'
+  // Flashcards and quizzes can be asked for early: they start when the lecture is ready.
+  const canAskEarly = processing && (tab === 'flashcards' || tab === 'quiz')
   const split = tab === 'slides' && (frameWidth ?? window.innerWidth) >= SPLIT_MIN_WIDTH
 
   return (
@@ -142,10 +150,25 @@ function LectureView({ lectureId, tab }: { lectureId: string; tab: LectureTab })
               </ol>
             </nav>
             <LectureStatusBadge lecture={lecture} upload={upload} />
+            <Menu
+              label="More actions for this lecture"
+              className="shrink-0"
+              items={[
+                { label: 'Rename', icon: Pencil, onSelect: () => setRenaming(true) },
+                { label: 'Delete', icon: Trash2, danger: true, onSelect: () => setDeleting(true) },
+              ]}
+            >
+              <MoreHorizontal className="h-[18px] w-[18px]" aria-hidden="true" />
+            </Menu>
           </div>
 
           {/* On the other tabs the "not ready yet" card shows the same progress, in the middle of the page. */}
-          {processing && tab === 'slides' && (
+          {processing && tab === 'slides' && lecture.status === 'queued' && (
+            <p className="w-full text-xs text-muted-foreground sm:w-72" aria-live="polite">
+              {queueSentence(lecture.queue_position)}
+            </p>
+          )}
+          {processing && tab === 'slides' && lecture.status !== 'queued' && (
             <div className="w-full space-y-1 sm:w-64">
               <Progress value={progressPercent(lecture)} label={progressLabel(lecture)} />
               <p className="truncate text-xs text-muted-foreground" aria-live="polite">
@@ -192,7 +215,7 @@ function LectureView({ lectureId, tab }: { lectureId: string; tab: LectureTab })
           <SlidesTab lecture={lecture} split={split} onSlideChange={setLastSlide} />
         ) : (
           <div className="mx-auto w-full max-w-5xl flex-1 px-4 py-6 sm:px-8 sm:py-8">
-            {!ready ? (
+            {!ready && !canAskEarly ? (
               <LectureNotReady lecture={lecture} tab={tab} />
             ) : tab === 'guide' ? (
               <GuideTab lecture={lecture} />
@@ -206,6 +229,13 @@ function LectureView({ lectureId, tab }: { lectureId: string; tab: LectureTab })
           </div>
         )}
       </Suspense>
+
+      <RenameLectureDialog lecture={renaming ? lecture : null} onClose={() => setRenaming(false)} />
+      <DeleteLectureDialog
+        lecture={deleting ? lecture : null}
+        onClose={() => setDeleting(false)}
+        onDeleted={() => navigate(coursePath(lecture.course_id), { replace: true })}
+      />
     </div>
   )
 }

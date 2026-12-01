@@ -67,9 +67,18 @@ def auth(repo: S3Repo, cfg: Config, clock: Clock) -> AuthService:
 
 
 @pytest.fixture
-def api(cfg: Config, storage: S3Storage, repo: S3Repo, auth: AuthService) -> Api:
+def lambda_client() -> FakeLambdaClient:
+    return FakeLambdaClient()
+
+
+@pytest.fixture
+def api(cfg: Config, storage: S3Storage, repo: S3Repo, auth: AuthService,
+        lambda_client: FakeLambdaClient) -> Api:
     # The API uses the real wall clock for "is this lecture stuck?" checks.
-    return Api(cfg, storage, repo, auth)
+    api = Api(cfg, storage, repo, auth)
+    # The API may start a waiting lecture itself (the queue's safety net): never the real Lambda.
+    api.invoker = LambdaInvoker(cfg.process_function_name, client=lambda_client)
+    return api
 
 
 @pytest.fixture
@@ -80,11 +89,6 @@ def bedrock_runtime() -> FakeBedrockRuntime:
 @pytest.fixture
 def bedrock(cfg: Config, repo: S3Repo, bedrock_runtime: FakeBedrockRuntime) -> BedrockClient:
     return BedrockClient(cfg, repo, client=bedrock_runtime, sleep=lambda seconds: None, jitter=lambda: 0.0)
-
-
-@pytest.fixture
-def lambda_client() -> FakeLambdaClient:
-    return FakeLambdaClient()
 
 
 @pytest.fixture

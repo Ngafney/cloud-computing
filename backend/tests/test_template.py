@@ -276,7 +276,7 @@ def test_parameter_defaults_match_the_code_defaults():
     assert parameters["DailyBudgetUsd"]["Default"] == defaults.daily_budget_usd == 2
     assert parameters["MaxSlidesPerPdf"]["Default"] == defaults.max_slides_per_pdf == 50
     assert parameters["MaxPdfMb"]["Default"] == defaults.max_pdf_mb == 25
-    assert parameters["MaxLecturesPerUser"]["Default"] == defaults.max_lectures_per_user == 20
+    assert parameters["MaxLecturesPerUser"]["Default"] == defaults.max_lectures_per_user == 60
     assert parameters["SlidesPerBatch"]["Default"] == defaults.slides_per_batch == 5
     assert parameters["ImageMaxPx"]["Default"] == defaults.image_max_px == 1024
     assert parameters["ProcessingMode"]["Default"] == defaults.default_processing_mode == "multimodal"

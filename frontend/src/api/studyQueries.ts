@@ -24,13 +24,16 @@ export const studyKeys = {
 
 /* ---------- Flashcards ---------- */
 
-/** The lecture's flashcards. Asks again every 3 seconds while they are being written. */
+/** Still on its way: being written, or waiting for the lecture to finish processing. */
+const inProgress = (status: string | undefined) => status === 'generating' || status === 'queued'
+
+/** The lecture's flashcards. Asks again every 3 seconds while they are waiting or being written. */
 export function useFlashcards(lectureId: string | undefined) {
   return useQuery({
     queryKey: studyKeys.flashcards(lectureId ?? ''),
     queryFn: ({ signal }) => studyApi.getFlashcards(lectureId!, signal),
     enabled: !!lectureId,
-    refetchInterval: (query) => (query.state.data?.status === 'generating' ? STATUS_POLL_MS : false),
+    refetchInterval: (query) => (inProgress(query.state.data?.status) ? STATUS_POLL_MS : false),
   })
 }
 
@@ -81,7 +84,7 @@ export function useQuizzes(lectureId: string | undefined) {
     queryFn: ({ signal }) => studyApi.listQuizzes(lectureId!, signal),
     enabled: !!lectureId,
     refetchInterval: (query) =>
-      query.state.data?.some((quiz) => quiz.status === 'generating') ? STATUS_POLL_MS : false,
+      query.state.data?.some((quiz) => inProgress(quiz.status)) ? STATUS_POLL_MS : false,
   })
 }
 
@@ -90,7 +93,7 @@ export function useQuiz(lectureId: string | undefined, quizId: string | null) {
     queryKey: studyKeys.quiz(lectureId ?? '', quizId ?? ''),
     queryFn: ({ signal }) => studyApi.getQuiz(lectureId!, quizId!, signal),
     enabled: !!lectureId && !!quizId,
-    refetchInterval: (query) => (query.state.data?.status === 'generating' ? STATUS_POLL_MS : false),
+    refetchInterval: (query) => (inProgress(query.state.data?.status) ? STATUS_POLL_MS : false),
   })
 }
 

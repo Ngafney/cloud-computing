@@ -19,7 +19,11 @@ export type Flashcard = {
   slide_numbers: number[]
 }
 
-export type FlashcardsStatus = 'ready' | 'generating' | 'not_generated' | 'failed'
+/**
+ * "queued": asked for while the lecture was still waiting or being processed.
+ * The cards are written automatically as soon as the lecture is ready.
+ */
+export type FlashcardsStatus = 'ready' | 'queued' | 'generating' | 'not_generated' | 'failed'
 export type CardState = 'known' | 'review'
 /** Only cards the student has marked appear here. */
 export type FlashcardProgress = Record<string, CardState>
@@ -43,7 +47,8 @@ export type FlashcardProgressResponse = { progress: FlashcardProgress }
 
 export type QuizDifficulty = 'easy' | 'medium' | 'hard'
 export type QuestionType = 'multiple_choice' | 'true_false' | 'short_answer' | 'computational' | 'conceptual'
-export type QuizStatus = 'generating' | 'ready' | 'failed'
+/** "queued": asked for before the lecture finished processing. It is written as soon as the lecture is ready. */
+export type QuizStatus = 'queued' | 'generating' | 'ready' | 'failed'
 
 /** A choice index (multiple choice), true/false, a number (computational) or text. */
 export type QuizAnswer = number | boolean | string

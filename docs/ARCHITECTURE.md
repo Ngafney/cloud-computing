@@ -109,7 +109,7 @@ Region for everything: **us-east-1**. Stack name: **`studypartner`**. Nothing be
 | **AWS Lambda** | Runs all our code: the website, the API and lecture processing. Python 3.13, x86_64. | `WebFunction` (256 MB, 10 s), `ApiFunction` (1024 MB, 30 s), `ProcessFunction` (2048 MB, 300 s, `EventInvokeConfig`: 2 retries, events kept up to 1 hour) | Per request (about $0.20 per million) plus per second of run time (about $0.0000167 per GB-second). $0 when idle. An API call is a fraction of a second. Processing a 50-slide lecture is roughly 2 GB × 5 minutes ≈ 600 GB-seconds ≈ **$0.01** (estimate, not measured). | As planned (SPEC §4). No servers to pay for while idle. |
 | **Lambda Function URLs** | The two public HTTPS addresses: the website (`WebsiteUrl`) and the API (`ApiUrl`). | `FunctionUrlConfig` on `WebFunction` and `ApiFunction`, plus `WebUrlPermission`, `WebUrlInvokePermission`, `ApiUrlPermission`, `ApiUrlInvokePermission` | No charge of their own. You pay the normal Lambda request and run time. | Replaces **API Gateway** (blocked) for the API and **CloudFront** (blocked) for the website. |
 | **Lambda asynchronous invocation** | The "queue" for background work: S3 starts processing, the processing function starts its own next step, and the API starts flashcard, quiz and index jobs. | `NotificationConfiguration` on `DataBucket`, `ProcessUploadPermission`, `EventInvokeConfig`, the `lambda:InvokeFunction` statements in `ApiRole` and `ProcessRole` | Just Lambda requests: about 10 per lecture. Effectively $0. | Replaces **SQS and its dead-letter queue** (blocked). |
-| **Amazon S3** | One private bucket for everything: uploaded PDFs, slide explanations, study guides, flashcards, quizzes, the tutor's search index, and the JSON records a database would normally hold. | `DataBucket` (`studypartner-data-<account-id>`): Block Public Access, SSE-S3 encryption, CORS for browser upload, two lifecycle rules, upload notification | Storage about $0.023 per GB-month, writes and lists about $0.005 per 1,000, reads about $0.0004 per 1,000. One user at the limit (20 lectures × 25 MB) is 0.5 GB ≈ **1 cent a month**. Requests add fractions of a cent. | Storage as planned. It also replaces **DynamoDB** (blocked) as the database. |
+| **Amazon S3** | One private bucket for everything: uploaded PDFs, slide explanations, study guides, flashcards, quizzes, the tutor's search index, and the JSON records a database would normally hold. | `DataBucket` (`studypartner-data-<account-id>`): Block Public Access, SSE-S3 encryption, CORS for browser upload, two lifecycle rules, upload notification | Storage about $0.023 per GB-month, writes and lists about $0.005 per 1,000, reads about $0.0004 per 1,000. One user at the limit (60 lectures × 25 MB) is 1.5 GB ≈ **3 to 4 cents a month**. Requests add fractions of a cent. | Storage as planned. It also replaces **DynamoDB** (blocked) as the database. |
 | **Amazon Bedrock: Nova Lite** | Explains each slide (text or image), writes the study guide, flashcards and quiz questions, and answers tutor questions. Called through the cross-Region inference profile `us.amazon.nova-lite-v1:0`. | No resource. Parameters `BedrockModelId`, `TextModelId`, the two price parameters, and the `InvokeNovaModels` statements in `ApiRole` and `ProcessRole` | Per token: $0.00006 per 1,000 input and $0.00024 per 1,000 output tokens (the prices set in `template.yaml`). Measured: one slide sent as an image = 2,596 in / 304 out ≈ **$0.00023**. A 50-slide lecture is roughly **1 to 3 cents**, a tutor question about **$0.0003** (both estimates). | As planned (SPEC §5). The biggest variable cost, so the app caps it at $2 a day. |
 | **Amazon Bedrock: Titan Text Embeddings V2** | Turns each slide's summary, and each tutor question, into 512 numbers so the tutor can find the slides that match a question. | No resource. Parameters `EmbeddingModelId`, `PriceEmbeddingPer1KTokensUsd`, and the `InvokeEmbeddingModel` statements | $0.00002 per 1,000 tokens (price set in `template.yaml`). Indexing a 30-slide lecture ≈ $0.0002, one question ≈ $0.0000004 (estimates). | As planned (SPEC §5). No vector database: the vectors sit in `embeddings.json` in S3 and are compared in plain Python. |
 | **Amazon CloudWatch Logs** | Each function writes short JSON log lines: ids, counts, timings, tokens, cost. Used for debugging and for the cost and latency numbers of the case study. | `WebLogGroup`, `ApiLogGroup`, `ProcessLogGroup` (14-day retention) | About $0.50 per GB written and $0.03 per GB-month stored. Ours are a few MB: under a cent. | As planned. Logs only: no alarms or dashboards. |
@@ -178,15 +178,23 @@ This function reads no data and calls no AI. Its role can only write its own log
 
 ### ③ ④ ⑤ Uploading and processing a lecture
 
-1. **Ask to upload.** `POST /lectures/upload` checks the limits (PDF only, 25 MB, 20 lectures
-   per user, 2 being processed at once), writes `lecture.json` with status `awaiting_upload`,
-   and returns a presigned upload form that is valid for 5 minutes.
+1. **Ask to upload.** `POST /lectures/upload` checks the limits (PDF only, 25 MB, 60 lectures
+   per user), writes `lecture.json` with status `awaiting_upload`, and returns a presigned
+   upload form that is valid for 5 minutes. Any number of lectures can be uploaded one after
+   another; how many are *processed* at once is decided in step 4.
 2. **③ Upload.** The browser sends the PDF **straight to S3** with that form. The file never
    passes through Lambda. S3 itself refuses anything over 25 MB or not labelled as a PDF.
 3. **④ S3 starts the processing.** When `.../original.pdf` appears, S3 invokes the
    **processing function** asynchronously. The browser meanwhile asks
    `GET /lectures/{id}/status` every 3 seconds.
-4. **Step "start".** The function opens the PDF with PyMuPDF and rejects files that are not a
+4. **Step "start".** First the lecture needs one of the student's **two processing slots**. If
+   both are in use it is marked `queued` (the app shows "Queued · #3 in line") and the function
+   stops there. When another lecture completes, fails or is deleted, the slot goes to the
+   lecture that has waited longest: one conditional write on its `lecture.json` (`queued` →
+   `processing`) decides who starts it, and that function, or the API on the student's next
+   request, sends its "start" message. There is no queue service behind this: the line is the
+   lecture records themselves.
+   With a slot, the function opens the PDF with PyMuPDF and rejects files that are not a
    PDF, are password-protected or have more than 50 pages. If the same student already
    processed the identical file in the same mode, the earlier slides and study guide are copied
    and the lecture is finished at no AI cost. Otherwise it looks at the whole deck once,
@@ -214,7 +222,8 @@ This function reads no data and calls no AI. Its role can only write its own log
 7. **If something goes wrong.** Every step can safely run twice: finished slides are skipped
    and a short "lease" in `lecture.json` stops two runs from working on the same lecture.
    Lambda retries a failed step twice. The code counts the attempts and marks the lecture
-   `failed` on the third. A lecture with no progress for 75 minutes is shown as failed by the API.
+   `failed` on the third. A lecture that got its slot and then made no progress for 75 minutes
+   is shown as failed by the API. Waiting in line never counts as "no progress".
 
 A lecture needs about 10 chained invocations at most (1 start, up to 8 batches, 1 finalize).
 Lambda stops chains of self-invocations at about 16, which is why large decks use bigger batches.
@@ -293,9 +302,9 @@ planned services, so `template.yaml` deploys the right-hand column instead.
 | **CloudFront + S3** serve the frontend | The **website function** behind a Function URL serves the built files | No CDN, no edge caching, no custom domain. Every first page load runs a Lambda. Files are limited to about 4 MB each. Softened by gzip and one-year browser caching of the app's files. |
 | **API Gateway** in front of the API | A **Function URL** on the API function | No request throttling, usage plans or gateway-level sign-in check. The code checks the token itself, and the app's own limits apply (login lockout, upload limits, daily AI budget). |
 | **Cognito** for sign-in | **Own e-mail + password login** inside the API function | We store password hashes ourselves. No MFA, no password-reset e-mail, no sign-up page. The owner creates accounts by script. |
-| **DynamoDB** for courses, lectures, status and users | **JSON files in the S3 bucket**, updated with conditional writes | No queries or indexes: a list is "list a folder, then read each file". Slower than a database and fine for 20 lectures per user, not for thousands of users. No atomic counters, so a busy record is retried. |
+| **DynamoDB** for courses, lectures, status and users | **JSON files in the S3 bucket**, updated with conditional writes | No queries or indexes: a list is "list a folder, then read each file". Slower than a database and fine for 60 lectures per user, not for thousands of users. No atomic counters, so a busy record is retried. |
 | **S3 event → SQS → processing**, with a **dead-letter queue** | **S3 event → processing function directly**, which then **invokes itself** for each next step | No queue to inspect and no dead-letter queue. Instead: Lambda's two automatic retries, an attempt counter that marks the lecture failed, and the 75-minute "stuck" check. Chains are kept to about 10 steps because Lambda stops self-invocation loops at about 16. |
-| **Bounded concurrency** on the processing function | App-level limits only: 2 lectures being processed per user, one worker per lecture | No hard cap on parallel runs. Reserved concurrency cannot be set because the lab's account limit is too low. |
+| **Bounded concurrency** on the processing function | App-level limits only: 2 lectures being processed per user (the rest wait in line as `queued`), one worker per lecture | No hard cap on parallel runs across users. Reserved concurrency cannot be set because the lab's account limit is too low. A finished lecture can only start the next one inside its own chain of invocations while a whole lecture still fits under Lambda's limit of about 16; otherwise the API starts it when the student's browser next asks. |
 | **AWS Budgets** alerts next to app limits | The app's **daily budget guard** ($2 a day) plus the lab's "Used $X of $75" counter | The guard works from estimated cost (tokens × the configured prices), not from the real bill. |
 | Quizzes generated during ingestion (§6 diagram) | Quizzes are written **only on request** (10 a day) | Saves money: no quiz is paid for unless a student wants one. |
 | Temporary slide images stored in S3 (§4) | Slide images are made in memory and sent to Bedrock, **never stored** | Nothing to clean up. The image is rendered again if the tutor needs it. |
@@ -335,7 +344,7 @@ S3 may invoke the processing function only from this account and this bucket.
 **Budget guard and limits.** Before every Bedrock call the day's estimated spend
 (`db/spend/<date>.json`) is compared with `DailyBudgetUsd` ($2). Over the limit, AI calls stop
 until midnight UTC. On top of that: 30 tutor questions and 10 new quizzes per user per day,
-20 lectures per user, 2 processed at once, 25 MB and 50 slides per PDF, and a cap on the
+60 lectures per user, 2 processed at once (more wait in line), 25 MB and 50 slides per PDF, and a cap on the
 output length of every model call.
 
 **Untrusted documents.** Slide text and images are passed to the model as data between random

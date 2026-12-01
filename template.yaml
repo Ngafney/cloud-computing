@@ -58,8 +58,12 @@ Parameters:
     MaxValue: 100
   MaxLecturesPerUser:
     Type: Number
-    Default: 20
+    Default: 60
     MinValue: 1
+    Description: >-
+      Lectures one user may keep (a whole course's chapters, for a few courses).
+      Any number can be uploaded at once: at most two per user are processed at
+      the same time, the rest wait in line (backend/README.md, "The processing queue").
   SlidesPerBatch:
     Type: Number
     Default: 5
@@ -332,7 +336,9 @@ Resources:
       # event twice; the code counts attempts and marks the lecture "failed"
       # on the third failure, because there is no dead-letter queue (SQS is blocked).
       # A lecture needs at most about 10 chained invocations, which stays below
-      # Lambda's recursive-loop limit (about 16).
+      # Lambda's recursive-loop limit (about 16). A finished lecture starts the
+      # next waiting one only when a whole lecture still fits in its chain
+      # (MAX_CHAIN_HOPS in config.py); otherwise the API starts it.
       EventInvokeConfig:
         MaximumRetryAttempts: 2
         MaximumEventAgeInSeconds: 3600

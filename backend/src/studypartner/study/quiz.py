@@ -25,6 +25,8 @@ from .settings import SELF_GRADED_TYPES
 MAX_TEXT_ANSWER_CHARS = 4000
 ZERO_ANSWER_TOLERANCE = 1e-9
 STALE_MESSAGE = "Writing this quiz took too long and was stopped. Please create a new quiz."
+LECTURE_FAILED_MESSAGE = "The lecture could not be processed, so this quiz was not written."
+WAITING = "queued"      # asked for while the lecture was still being processed (see store.py)
 _PUBLIC_FIELDS = ("question_id", "type", "prompt", "choices", "slide_numbers", "difficulty")
 _REVEALED_FIELDS = ("answer", "tolerance", "explanation", "rubric")
 _NUMBER_RE = re.compile(r"^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$")
@@ -139,18 +141,28 @@ def apply_self_grades(quiz: dict, attempt: dict, self_grades: Dict[str, Any]) ->
 # --- views -------------------------------------------------------------------
 
 def is_stale(quiz: dict, now: float, stale_s: int) -> bool:
+    """Has writing this quiz taken too long? A quiz that waits for its lecture is never stale."""
     if quiz.get("status") != "generating":
         return False
+    # A quiz that waited for its lecture only started later: measure from then.
+    since = quiz.get("generation_started_at") or quiz.get("created_at")
     try:
-        created = datetime.fromisoformat(str(quiz.get("created_at")).replace("Z", "+00:00"))
+        started = datetime.fromisoformat(str(since).replace("Z", "+00:00"))
     except ValueError:
         return True
-    if created.tzinfo is None:
-        created = created.replace(tzinfo=timezone.utc)
-    return now - created.timestamp() > stale_s
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return now - started.timestamp() > stale_s
 
 
-def status_of(quiz: dict, now: float, stale_s: int) -> str:
+def status_of(quiz: dict, now: float, stale_s: int, lecture_status: Optional[str] = None) -> str:
+    """The status to show: "queued", "generating", "ready" or "failed".
+
+    `lecture_status` is the lecture's status when the caller knows it: a quiz
+    that waits for a lecture that failed will never be written.
+    """
+    if quiz.get("status") == WAITING and lecture_status == "failed":
+        return "failed"
     return "failed" if is_stale(quiz, now, stale_s) else str(quiz.get("status") or "failed")
 
 
@@ -199,9 +211,9 @@ def result_view(quiz: dict, attempt: dict) -> dict:
     }
 
 
-def quiz_summary(quiz: dict, now: float, stale_s: int) -> dict:
+def quiz_summary(quiz: dict, now: float, stale_s: int, lecture_status: Optional[str] = None) -> dict:
     """One row of GET /lectures/{id}/quizzes."""
-    status = status_of(quiz, now, stale_s)
+    status = status_of(quiz, now, stale_s, lecture_status)
     return {
         "quiz_id": quiz.get("quiz_id"),
         "status": status,
@@ -219,12 +231,14 @@ def quiz_summary(quiz: dict, now: float, stale_s: int) -> dict:
 def _error_message(quiz: dict, status: str) -> Optional[str]:
     if status != "failed":
         return None
+    if quiz.get("status") == WAITING:
+        return LECTURE_FAILED_MESSAGE
     return quiz.get("error_message") or STALE_MESSAGE
 
 
-def quiz_view(quiz: dict, now: float, stale_s: int) -> dict:
+def quiz_view(quiz: dict, now: float, stale_s: int, lecture_status: Optional[str] = None) -> dict:
     """GET /lectures/{id}/quizzes/{quiz_id}: questions without answers until the quiz was submitted."""
-    view = quiz_summary(quiz, now, stale_s)
+    view = quiz_summary(quiz, now, stale_s, lecture_status)
     attempts = quiz.get("attempts") or []
     submitted = bool(attempts)
     ready = view["status"] == "ready"

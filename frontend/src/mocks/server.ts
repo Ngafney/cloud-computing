@@ -17,6 +17,7 @@ import type {
   StudyGuide,
 } from '@/api/types'
 import { MAX_PDF_BYTES, MAX_SLIDES_PER_PDF, MOCK_API_URL } from '@/config'
+import { cleanLectureTitle, compareTitles, LECTURES_PROCESSED_AT_ONCE } from '@/lib/lecture'
 import {
   emptyMetrics,
   placeholderSlide,
@@ -36,7 +37,8 @@ import { mockTutorChat, mockTutorMetrics } from './tutor'
 import { handleStudyRoute, resetStudyMock } from './studyTools'
 
 const MOCK_STORAGE_URL = 'https://mock-storage.studypartner.invalid/upload'
-const MAX_LECTURES_PER_USER = 20
+export const MOCK_MAX_LECTURES_PER_USER = 60
+const MAX_LECTURES_PER_USER = MOCK_MAX_LECTURES_PER_USER
 // "/" never appears in an encoded email, so it is a safe separator.
 const TOKEN_PREFIX = 'mock-token/'
 const TOKEN_LIFETIME_MS = 12 * 60 * 60 * 1000
@@ -44,11 +46,16 @@ const TOKEN_LIFETIME_MS = 12 * 60 * 60 * 1000
 /**
  * Simulated processing speed. Slow enough that the progress bar can be seen
  * moving between the 3-second status checks.
+ *
+ * As on the real backend, only two lectures are processed at once. A third
+ * upload waits with status "queued" and a place in line, and starts when one
+ * of the two is done (or fails, or is deleted).
  */
-export const MOCK_QUEUE_MS = 2000
+/** From getting a slot to the first slide: "Reading the PDF". */
+export const MOCK_START_MS = 2000
 export const MOCK_PER_SLIDE_MS = 2500
 export const MOCK_STUDY_GUIDE_MS = 4000
-const QUEUE_MS = MOCK_QUEUE_MS
+const START_MS = MOCK_START_MS
 const PER_SLIDE_MS = MOCK_PER_SLIDE_MS
 const STUDY_GUIDE_MS = MOCK_STUDY_GUIDE_MS
 
@@ -68,18 +75,32 @@ type Simulation = {
   failAfter: number | null
 }
 
+/**
+ * A lecture whose file has arrived and that waits for one of the two processing slots.
+ * `pages` is null for the short moment in which the file is still being opened.
+ */
+type Waiting = { since: number; pages: string[] | null }
+
 type LectureRecord = {
   lecture: Lecture
   /** Form fields handed out by POST /lectures/upload, until the file arrives. */
   expectedFields: Record<string, string> | null
   pdf: Blob | null
   pdfUrl: string | null
+  /** Set while the lecture waits in line. */
+  waiting: Waiting | null
+  /** Set once it has a slot: from then on its state follows from the clock. */
   simulation: Simulation | null
   slides: Slide[]
   studyGuide: StudyGuide | null
 }
 
-type Database = { courses: Map<string, Course>; lectures: Map<string, LectureRecord> }
+type Database = {
+  courses: Map<string, Course>
+  lectures: Map<string, LectureRecord>
+  /** Slots that were in use by lectures deleted while they were processed: [from, until]. */
+  freedSlots: { from: number; until: number }[]
+}
 
 let db: Database = seed()
 
@@ -116,6 +137,7 @@ function seed(): Database {
     expectedFields: null,
     pdf: null, // drawn the first time it is requested
     pdfUrl: null,
+    waiting: null,
     simulation: null,
     slides: sampleSlides,
     studyGuide: {
@@ -144,12 +166,13 @@ function seed(): Database {
     expectedFields: null,
     pdf: null,
     pdfUrl: null,
+    waiting: null,
     simulation: null,
     slides: [],
     studyGuide: null,
   })
 
-  return { courses, lectures }
+  return { courses, lectures, freedSlots: [] }
 }
 
 /** Test helper: back to the initial sample data. */
@@ -184,16 +207,78 @@ function inventedMetrics(mode: ProcessingMode, done: number, finished: boolean):
     inference_ms: done * 1200 + (finished ? 3500 : 0),
     retries: 0,
     estimated_cost_usd: Number(((input * 0.06 + output * 0.24) / 1_000_000).toFixed(6)),
-    processing_ms: finished ? QUEUE_MS + done * PER_SLIDE_MS + STUDY_GUIDE_MS : null,
+    processing_ms: finished ? START_MS + done * PER_SLIDE_MS + STUDY_GUIDE_MS : null,
     model_id: SAMPLE_MODEL_ID,
     deduplicated_from: null,
   }
 }
 
-/** Works out what a lecture looks like right now from the time since its upload. */
+/* ---------- The line for the two processing slots ---------- */
+
+/** When a lecture's pretend processing is over (completed or failed) and its slot is free again. */
+function finishTime(simulation: Simulation): number {
+  if (simulation.failAfter !== null) return simulation.startedAt + START_MS + simulation.failAfter * PER_SLIDE_MS
+  return simulation.startedAt + START_MS + simulation.pages.length * PER_SLIDE_MS + STUDY_GUIDE_MS
+}
+
+/** Lectures that wait for a slot, oldest upload first. */
+function waitingLine(): LectureRecord[] {
+  return [...db.lectures.values()]
+    .filter((record) => record.waiting !== null)
+    .sort((a, b) => a.lecture.created_at.localeCompare(b.lecture.created_at) || a.waiting!.since - b.waiting!.since)
+}
+
+/**
+ * Gives free slots to the lectures that have waited longest. A lecture starts
+ * at the moment its slot became free, even if nobody asked in between, so the
+ * demo does not depend on how often the page happens to ask.
+ */
+function advanceQueue(): void {
+  const now = mockSettings.now()
+  for (;;) {
+    const next = waitingLine()[0]
+    if (!next?.waiting) return
+    const pages = next.waiting.pages
+    if (!pages) return // its file is still being opened; it keeps its place at the head of the line
+    const running = [...db.lectures.values()].flatMap((record) => (record.simulation ? [record.simulation] : []))
+    // Not before it joined the line, and not before a lecture that already started (first come, first served).
+    const earliest = Math.max(next.waiting.since, ...running.map((simulation) => simulation.startedAt))
+    // The slots in use at that moment, by the time each becomes free.
+    const busyUntil = [...running.map(finishTime), ...db.freedSlots.map((slot) => slot.until)]
+      .filter((until) => until > earliest)
+      .sort((a, b) => a - b)
+    const startAt =
+      busyUntil.length < LECTURES_PROCESSED_AT_ONCE
+        ? earliest
+        : busyUntil[busyUntil.length - LECTURES_PROCESSED_AT_ONCE]!
+    if (startAt > now) return // still waiting, and so is everyone behind it
+    next.simulation = {
+      startedAt: startAt,
+      pages,
+      failAfter: /fail/i.test(next.lecture.original_filename) ? Math.min(2, pages.length) : null,
+    }
+    next.waiting = null
+  }
+}
+
+/** 1 = next to be processed. null for a lecture that is not waiting. */
+function queuePosition(record: LectureRecord): number | null {
+  if (!record.waiting) return null
+  const index = waitingLine().indexOf(record)
+  return index < 0 ? null : index + 1
+}
+
+/** Works out what a lecture looks like right now from the time since it got its slot. */
 function snapshot(record: LectureRecord): Snapshot {
-  const { lecture, simulation } = record
-  if (!simulation) return { lecture, slides: record.slides, studyGuide: record.studyGuide }
+  const { simulation } = record
+  if (!simulation) {
+    const position = queuePosition(record)
+    const lecture: Lecture = position
+      ? { ...record.lecture, status: 'queued', queue_position: position }
+      : { ...record.lecture, queue_position: null }
+    return { lecture, slides: record.slides, studyGuide: record.studyGuide }
+  }
+  const lecture: Lecture = { ...record.lecture, queue_position: null }
 
   const now = mockSettings.now()
   const elapsed = now - simulation.startedAt
@@ -203,19 +288,20 @@ function snapshot(record: LectureRecord): Snapshot {
   const slidesUpTo = (count: number) =>
     simulation.pages.slice(0, count).map((text, i) => placeholderSlide(i + 1, text, slideMethod(mode, i + 1)))
 
-  if (elapsed < QUEUE_MS) {
+  if (elapsed < START_MS) {
+    // It has a slot and is opening the file: "Reading the PDF".
     return {
-      lecture: { ...lecture, status: 'queued', updated_at: iso(simulation.startedAt) },
+      lecture: { ...lecture, status: 'processing', updated_at: iso(simulation.startedAt) },
       slides: [],
       studyGuide: null,
     }
   }
 
-  const done = Math.min(total, Math.floor((elapsed - QUEUE_MS) / PER_SLIDE_MS))
+  const done = Math.min(total, Math.floor((elapsed - START_MS) / PER_SLIDE_MS))
   const base = { ...lecture, slide_count: total }
 
   if (simulation.failAfter !== null && done >= simulation.failAfter) {
-    const failedAt = simulation.startedAt + QUEUE_MS + simulation.failAfter * PER_SLIDE_MS
+    const failedAt = simulation.startedAt + START_MS + simulation.failAfter * PER_SLIDE_MS
     return {
       lecture: {
         ...base,
@@ -237,7 +323,7 @@ function snapshot(record: LectureRecord): Snapshot {
         ...base,
         status: 'processing',
         processed_slides: done,
-        updated_at: iso(simulation.startedAt + QUEUE_MS + done * PER_SLIDE_MS),
+        updated_at: iso(simulation.startedAt + START_MS + done * PER_SLIDE_MS),
         metrics: inventedMetrics(mode, done, false),
       },
       slides: slidesUpTo(done),
@@ -245,7 +331,7 @@ function snapshot(record: LectureRecord): Snapshot {
     }
   }
 
-  const slidesDoneAt = simulation.startedAt + QUEUE_MS + total * PER_SLIDE_MS
+  const slidesDoneAt = simulation.startedAt + START_MS + total * PER_SLIDE_MS
   if (now - slidesDoneAt < STUDY_GUIDE_MS) {
     return {
       lecture: {
@@ -298,6 +384,7 @@ async function readPdfPagesWithPdfJs(file: Blob): Promise<string[]> {
 
 function failLecture(record: LectureRecord, message: string): void {
   record.simulation = null
+  record.waiting = null
   record.lecture = {
     ...record.lecture,
     status: 'failed',
@@ -306,10 +393,12 @@ function failLecture(record: LectureRecord, message: string): void {
   }
 }
 
-/** Plays the part of the S3 upload event: starts "processing" the stored file. */
+/** Plays the part of the S3 upload event: the stored file joins the line for a processing slot. */
 async function startProcessing(record: LectureRecord): Promise<void> {
   if (!record.pdf) return
-  record.lecture = { ...record.lecture, status: 'queued', updated_at: new Date(mockSettings.now()).toISOString() }
+  const arrivedAt = mockSettings.now()
+  record.lecture = { ...record.lecture, status: 'queued', updated_at: new Date(arrivedAt).toISOString() }
+  record.waiting = { since: arrivedAt, pages: null } // in line from the moment the file is there
   let pages: string[]
   try {
     pages = await mockSettings.readPdfPages(record.pdf)
@@ -329,11 +418,8 @@ async function startProcessing(record: LectureRecord): Promise<void> {
     )
     return
   }
-  record.simulation = {
-    startedAt: mockSettings.now(),
-    pages,
-    failAfter: /fail/i.test(record.lecture.original_filename) ? Math.min(2, pages.length) : null,
-  }
+  record.waiting = { since: arrivedAt, pages }
+  advanceQueue() // starts at once if one of the two slots is free
 }
 
 function releasePdf(record: LectureRecord): void {
@@ -421,6 +507,16 @@ function getRecord(lectureId: string): LectureRecord {
   return record
 }
 
+/** Deletes a lecture. If it held a processing slot, the slot counts as used until this moment. */
+function removeLecture(lectureId: string, record: LectureRecord): void {
+  const now = mockSettings.now()
+  if (record.simulation && finishTime(record.simulation) > now) {
+    db.freedSlots.push({ from: record.simulation.startedAt, until: now })
+  }
+  releasePdf(record)
+  db.lectures.delete(lectureId)
+}
+
 function withLectureCount(course: Course): Course {
   let count = 0
   for (const record of db.lectures.values()) if (record.lecture.course_id === course.course_id) count++
@@ -487,6 +583,7 @@ function metricsCsv(): string {
 /* ---------- Routes ---------- */
 
 function route(method: string, path: string, init: RequestInit): Response {
+  advanceQueue()
   const segments = path.split('/').filter(Boolean).map(decodeURIComponent)
   const [a, b, c, d] = segments
   const is = (m: string, length: number) => method === m && segments.length === length
@@ -554,12 +651,10 @@ function route(method: string, path: string, init: RequestInit): Response {
   if (a === 'courses' && b && is('DELETE', 2)) {
     getCourse(b)
     for (const [lectureId, record] of db.lectures) {
-      if (record.lecture.course_id === b) {
-        releasePdf(record)
-        db.lectures.delete(lectureId)
-      }
+      if (record.lecture.course_id === b) removeLecture(lectureId, record)
     }
     db.courses.delete(b)
+    advanceQueue()
     return noContent()
   }
 
@@ -568,7 +663,8 @@ function route(method: string, path: string, init: RequestInit): Response {
     const lectures = [...db.lectures.values()]
       .filter((record) => record.lecture.course_id === b)
       .map((record) => snapshot(record).lecture)
-      .sort((x, y) => y.created_at.localeCompare(x.created_at))
+      // Alphabetical, numbers counted as numbers ("CH 2" before "CH 10"); the older upload first on a tie.
+      .sort((x, y) => compareTitles(x.title, y.title) || x.created_at.localeCompare(y.created_at))
     return json({ lectures })
   }
 
@@ -609,6 +705,7 @@ function route(method: string, path: string, init: RequestInit): Response {
       title,
       original_filename: filename,
       status: 'awaiting_upload',
+      queue_position: null,
       processing_mode: mode,
       slide_count: null,
       processed_slides: 0,
@@ -633,6 +730,7 @@ function route(method: string, path: string, init: RequestInit): Response {
       expectedFields: fields,
       pdf: null,
       pdfUrl: null,
+      waiting: null,
       simulation: null,
       slides: [],
       studyGuide: null,
@@ -644,16 +742,26 @@ function route(method: string, path: string, init: RequestInit): Response {
     return json(snapshot(getRecord(b)).lecture)
   }
 
-  if (a === 'lectures' && b && is('DELETE', 2)) {
+  if (a === 'lectures' && b && is('PATCH', 2)) {
     const record = getRecord(b)
-    releasePdf(record)
-    db.lectures.delete(b)
+    const body = readBody(init)
+    if (typeof body.title !== 'string') throw new HttpError(400, 'validation_error', "'title' must be text.")
+    const { title, error } = cleanLectureTitle(body.title)
+    if (title === null) throw new HttpError(400, 'validation_error', error)
+    // Only the title changes: the lecture keeps waiting, processing or being ready.
+    record.lecture = { ...record.lecture, title, updated_at: new Date(mockSettings.now()).toISOString() }
+    return json({ ...snapshot(record).lecture, title })
+  }
+
+  if (a === 'lectures' && b && is('DELETE', 2)) {
+    removeLecture(b, getRecord(b))
+    advanceQueue() // a lecture that was being processed leaves its slot to the next one in line
     return noContent()
   }
 
   if (a === 'lectures' && b && c === 'status' && is('GET', 3)) {
-    const { status, slide_count, processed_slides, error_message } = snapshot(getRecord(b)).lecture
-    return json({ status, slide_count, processed_slides, error_message })
+    const { status, slide_count, processed_slides, error_message, queue_position } = snapshot(getRecord(b)).lecture
+    return json({ status, slide_count, processed_slides, error_message, queue_position: queue_position ?? null })
   }
 
   if (a === 'lectures' && b && c === 'pdf' && is('GET', 3)) {
@@ -786,6 +894,7 @@ export async function mockUpload(url: string, form: FormData, options: MockUploa
 
 /** Test helper: the status a lecture has right now. */
 export function mockLectureStatus(lectureId: string): LectureStatus | null {
+  advanceQueue()
   const record = db.lectures.get(lectureId)
   return record ? snapshot(record).lecture.status : null
 }

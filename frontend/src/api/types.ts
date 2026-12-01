@@ -48,6 +48,11 @@ export type Lecture = {
   title: string
   original_filename: string
   status: LectureStatus
+  /**
+   * Place in line while status = "queued": 1 = next to be processed. null otherwise.
+   * At most two lectures per student are processed at once; the others wait, oldest upload first.
+   */
+  queue_position?: number | null
   processing_mode: ProcessingMode
   /** known after processing starts */
   slide_count: number | null
@@ -138,7 +143,12 @@ export type LectureStatusResponse = {
   slide_count: number | null
   processed_slides: number
   error_message: string | null
+  /** 1 = next to be processed; null unless status = "queued" */
+  queue_position?: number | null
 }
+
+/** PATCH /lectures/{lecture_id}: 1 to 200 characters after trimming. */
+export type RenameLectureBody = { title: string }
 
 export type PdfUrlResponse = { url: string }
 export type SlidesResponse = { slides: Slide[] }

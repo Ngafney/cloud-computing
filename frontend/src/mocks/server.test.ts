@@ -10,8 +10,9 @@ import { buildsOnOf, slideKindOf } from '@/pages/viewer/slideKind'
 import { SAMPLE_COURSE_ID, SAMPLE_LECTURE_ID } from './sampleData'
 import { buildSampleLecturePdf } from './samplePdf'
 import {
+  MOCK_MAX_LECTURES_PER_USER,
   MOCK_PER_SLIDE_MS,
-  MOCK_QUEUE_MS,
+  MOCK_START_MS,
   MOCK_STUDY_GUIDE_MS,
   mockFetch,
   mockSettings,
@@ -39,15 +40,38 @@ async function json<T>(response: Response): Promise<T> {
 
 const pdfFile = (name = 'week-1.pdf') => new File(['%PDF-1.4 test'], name, { type: 'application/pdf' })
 
-async function startUpload(filename = 'week-1.pdf'): Promise<UploadResponse> {
+async function startUpload(filename = 'week-1.pdf', title = 'Week 1'): Promise<UploadResponse> {
   const response = await call('POST', '/lectures/upload', {
     course_id: SAMPLE_COURSE_ID,
-    title: 'Week 1',
+    title,
     filename,
     file_size: 13,
   })
   expect(response.status).toBe(201)
   return json<UploadResponse>(response)
+}
+
+/** The whole upload of one file, as the app does it. Returns the lecture id. */
+async function uploadLecture(title: string, filename = `${title}.pdf`): Promise<string> {
+  const { lecture, upload } = await startUpload(filename, title)
+  await mockUpload(upload.url, buildUploadForm(upload.fields, pdfFile(filename)))
+  await Promise.resolve() // let the pretend "S3 event" put it in line
+  return lecture.lecture_id
+}
+
+/** One lecture's pretend processing from getting its slot to "completed" (three slides). */
+const LECTURE_MS = MOCK_START_MS + 3 * MOCK_PER_SLIDE_MS + MOCK_STUDY_GUIDE_MS
+
+type QueueRow = { title: string; status: string; queue_position: number | null }
+
+/** The uploaded lectures (not the two samples) as "title: status" or "title: queued #n", by title. */
+async function uploadedRows(): Promise<string[]> {
+  const { lectures } = await json<{ lectures: QueueRow[] }>(await call('GET', `/courses/${SAMPLE_COURSE_ID}/lectures`))
+  return lectures
+    .filter((lecture) => /^Chapter /.test(lecture.title))
+    .map((lecture) =>
+      lecture.status === 'queued' ? `${lecture.title}: queued #${lecture.queue_position}` : `${lecture.title}: ${lecture.status}`,
+    )
 }
 
 beforeEach(async () => {
@@ -196,9 +220,10 @@ describe('upload flow', () => {
     const slideCount = async () =>
       (await json<{ slides: unknown[] }>(await call('GET', `/lectures/${lecture.lecture_id}/slides`))).slides.length
 
-    expect(await status()).toMatchObject({ status: 'queued' })
+    // A slot is free, so it starts at once: first "Reading the PDF", without a slide count.
+    expect(await status()).toMatchObject({ status: 'processing', slide_count: null, queue_position: null })
 
-    now += MOCK_QUEUE_MS + 100 // past the queue
+    now += MOCK_START_MS + 100
     expect(await status()).toMatchObject({ status: 'processing', slide_count: 3, processed_slides: 0 })
 
     now += 2 * MOCK_PER_SLIDE_MS // two slides done
@@ -244,7 +269,7 @@ describe('upload flow', () => {
     expect(failed.error_message).toBeTruthy()
   })
 
-  it('enforces the limits from the contract: .pdf only, 25 MB, 20 lectures', async () => {
+  it('enforces the limits from the contract: .pdf only, 25 MB, 60 lectures', async () => {
     const base = { course_id: SAMPLE_COURSE_ID, title: 'T', file_size: 100 }
     expect((await call('POST', '/lectures/upload', { ...base, filename: 'slides.pptx' })).status).toBe(400)
     expect(
@@ -252,15 +277,157 @@ describe('upload flow', () => {
     ).toBe(413)
     expect((await call('POST', '/lectures/upload', { ...base, course_id: 'nope', filename: 'a.pdf' })).status).toBe(404)
 
-    for (let i = 0; i < 18; i++) await startUpload(`deck-${i}.pdf`) // 2 sample lectures + 18 = 20
+    // 2 sample lectures are there already. Many uploads at once are never refused for being "too many at once".
+    for (let i = 0; i < MOCK_MAX_LECTURES_PER_USER - 2; i++) await startUpload(`deck-${i}.pdf`)
     const overLimit = await call('POST', '/lectures/upload', { ...base, filename: 'one-too-many.pdf' })
     expect(overLimit.status).toBe(429)
+    expect(await json(overLimit)).toMatchObject({ error: { code: 'lecture_limit_reached' } })
   })
 
   it('deletes a lecture', async () => {
     const { lecture } = await startUpload()
     expect((await call('DELETE', `/lectures/${lecture.lecture_id}`)).status).toBe(204)
     expect((await call('GET', `/lectures/${lecture.lecture_id}`)).status).toBe(404)
+  })
+})
+
+describe('the processing queue', () => {
+  it('processes two lectures at a time and puts the others in line, oldest upload first', async () => {
+    for (const number of [1, 2, 3, 4, 5]) {
+      await uploadLecture(`Chapter ${number}`)
+      now += 1000
+    }
+    expect(await uploadedRows()).toEqual([
+      'Chapter 1: processing',
+      'Chapter 2: processing',
+      'Chapter 3: queued #1',
+      'Chapter 4: queued #2',
+      'Chapter 5: queued #3',
+    ])
+    // The same place in line is in the status answer the app polls, and on the lecture itself.
+    const [, , third, , fifth] = (
+      await json<{ lectures: Lecture[] }>(await call('GET', `/courses/${SAMPLE_COURSE_ID}/lectures`))
+    ).lectures.filter((lecture) => /^Chapter /.test(lecture.title))
+    expect(await json(await call('GET', `/lectures/${fifth!.lecture_id}/status`))).toEqual({
+      status: 'queued',
+      slide_count: null,
+      processed_slides: 0,
+      error_message: null,
+      queue_position: 3,
+    })
+    expect(await json(await call('GET', `/lectures/${third!.lecture_id}`))).toMatchObject({ queue_position: 1 })
+
+    now += LECTURE_MS - 5000 + 100 // chapter 1 (uploaded 5 s ago) is done: its slot goes to chapter 3
+    expect(await uploadedRows()).toEqual([
+      'Chapter 1: completed',
+      'Chapter 2: generating_study_guide',
+      'Chapter 3: processing',
+      'Chapter 4: queued #1',
+      'Chapter 5: queued #2',
+    ])
+
+    now += 1000 // chapter 2 is done too
+    expect((await uploadedRows()).slice(3)).toEqual(['Chapter 4: processing', 'Chapter 5: queued #1'])
+
+    now += LECTURE_MS // chapters 3 and 4 are done, chapter 5 got its slot when chapter 3 finished
+    expect((await uploadedRows()).slice(2)).toEqual([
+      'Chapter 3: completed',
+      'Chapter 4: completed',
+      'Chapter 5: processing',
+    ])
+    now += LECTURE_MS
+    expect(await uploadedRows()).toEqual([1, 2, 3, 4, 5].map((number) => `Chapter ${number}: completed`))
+  })
+
+  it('works out the same result when nobody asks in between', async () => {
+    const ids: string[] = []
+    for (const number of [1, 2, 3, 4]) {
+      ids.push(await uploadLecture(`Chapter ${number}`))
+    }
+    now += 2 * LECTURE_MS - 100 // just before the second pair can be done
+    expect((await uploadedRows()).slice(2)).toEqual(['Chapter 3: generating_study_guide', 'Chapter 4: generating_study_guide'])
+    now += 200
+    const done = await json<Lecture>(await call('GET', `/lectures/${ids[3]}`))
+    expect(done.status).toBe('completed')
+    // It only started when a slot was free, one whole lecture after it was uploaded.
+    expect(Date.parse(done.completed_at!) - Date.parse(done.created_at)).toBe(2 * LECTURE_MS)
+  })
+
+  it('gives the slot of a failed or deleted lecture to the next one in line', async () => {
+    const failing = await uploadLecture('Chapter 1', 'this-will-fail.pdf')
+    const second = await uploadLecture('Chapter 2')
+    await uploadLecture('Chapter 3')
+    await uploadLecture('Chapter 4')
+    expect((await uploadedRows()).slice(2)).toEqual(['Chapter 3: queued #1', 'Chapter 4: queued #2'])
+
+    now += MOCK_START_MS + 2 * MOCK_PER_SLIDE_MS + 100 // the sample failure stops after two slides
+    expect(await uploadedRows()).toEqual([
+      'Chapter 1: failed',
+      'Chapter 2: processing',
+      'Chapter 3: processing',
+      'Chapter 4: queued #1',
+    ])
+    expect((await json<Lecture>(await call('GET', `/lectures/${failing}`))).queue_position).toBeNull()
+
+    now += 1000
+    expect((await call('DELETE', `/lectures/${second}`)).status).toBe(204)
+    expect(await uploadedRows()).toEqual(['Chapter 1: failed', 'Chapter 3: processing', 'Chapter 4: processing'])
+    // Chapter 4 started when chapter 2 was deleted, not earlier.
+    now += LECTURE_MS - 100
+    expect((await uploadedRows())[2]).toBe('Chapter 4: generating_study_guide')
+    now += 200
+    expect((await uploadedRows())[2]).toBe('Chapter 4: completed')
+  })
+
+  it('moves the others up when a waiting lecture is deleted', async () => {
+    const ids: string[] = []
+    for (const number of [1, 2, 3, 4, 5]) ids.push(await uploadLecture(`Chapter ${number}`))
+    expect((await call('DELETE', `/lectures/${ids[2]}`)).status).toBe(204)
+    expect((await uploadedRows()).slice(2)).toEqual(['Chapter 4: queued #1', 'Chapter 5: queued #2'])
+  })
+})
+
+describe('lecture order and renaming', () => {
+  it('lists a course alphabetically, with numbers counted as numbers', async () => {
+    for (const title of ['CH 10 Queues', 'ch 2 Markov chains', 'CH 1 Intro', 'CH 9 Renewal']) {
+      await startUpload('deck.pdf', title)
+      now += 1000
+    }
+    const { lectures } = await json<{ lectures: Lecture[] }>(await call('GET', `/courses/${SAMPLE_COURSE_ID}/lectures`))
+    expect(lectures.map((lecture) => lecture.title).filter((title) => /^ch /i.test(title))).toEqual([
+      'CH 1 Intro',
+      'ch 2 Markov chains',
+      'CH 9 Renewal',
+      'CH 10 Queues',
+    ])
+  })
+
+  it('renames a lecture with PATCH and leaves everything else alone', async () => {
+    const lectureId = await uploadLecture('Chapter 1')
+    now += MOCK_START_MS + MOCK_PER_SLIDE_MS + 100 // in the middle of processing
+    const before = await json<Lecture>(await call('GET', `/lectures/${lectureId}`))
+    const response = await call('PATCH', `/lectures/${lectureId}`, { title: '  CH 1:   Bayes  ' })
+    expect(response.status).toBe(200)
+    const renamed = await json<Lecture>(response)
+    expect(renamed).toMatchObject({ title: 'CH 1: Bayes', status: 'processing', processed_slides: 1 })
+    expect(renamed).toMatchObject({ lecture_id: lectureId, slide_count: before.slide_count, created_at: before.created_at })
+
+    now += LECTURE_MS // it goes on to finish under its new name
+    expect(await json(await call('GET', `/lectures/${lectureId}`))).toMatchObject({ title: 'CH 1: Bayes', status: 'completed' })
+    // The sample lecture can be renamed too, and a waiting one keeps its place.
+    expect((await call('PATCH', `/lectures/${SAMPLE_LECTURE_ID}`, { title: 'Renamed sample' })).status).toBe(200)
+  })
+
+  it('validates the new title and answers 404 for a lecture that does not exist', async () => {
+    const lectureId = await uploadLecture('Chapter 1')
+    for (const body of [{}, { title: '' }, { title: '   ' }, { title: 7 }, { title: 'x'.repeat(201) }]) {
+      const response = await call('PATCH', `/lectures/${lectureId}`, body)
+      expect(response.status, JSON.stringify(body)).toBe(400)
+      expect(await json(response)).toMatchObject({ error: { code: 'validation_error' } })
+    }
+    expect((await call('PATCH', `/lectures/${lectureId}`, { title: 'x'.repeat(200) })).status).toBe(200)
+    expect((await call('PATCH', '/lectures/nope', { title: 'New' })).status).toBe(404)
+    expect((await call('PATCH', `/lectures/${lectureId}`, { title: 'New' }, false)).status).toBe(401)
   })
 })
 

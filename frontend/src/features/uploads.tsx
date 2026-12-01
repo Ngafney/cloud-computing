@@ -2,11 +2,15 @@
  * Upload manager.
  *
  * Lives above the pages so an upload keeps going while you move around the
- * app. Files are sent one at a time (kind to slow connections and to the
- * backend's limits). The steps for each file follow docs/API.md:
+ * app. Files are sent one at a time (kind to slow connections). The steps for
+ * each file follow docs/API.md:
  *   1. POST /lectures/upload  -> creates the lecture, returns a presigned POST
  *   2. POST the file straight to S3
  *   3. S3 starts processing by itself; we then poll the lecture's status
+ *
+ * Any number of files can be added at once. The backend processes two lectures
+ * at a time; the others show "Queued" with their place in line and start by
+ * themselves, so nothing here has to wait for processing.
  */
 import { useQueryClient } from '@tanstack/react-query'
 import {
@@ -25,6 +29,7 @@ import { queryKeys } from '@/api/queries'
 import type { Lecture, ProcessingMode } from '@/api/types'
 import { sendToPresignedPost } from '@/api/upload'
 import { useToast } from '@/components/ui/toast'
+import { pluralize } from '@/lib/format'
 
 export type UploadPhase = 'waiting' | 'creating' | 'uploading' | 'done' | 'error'
 
@@ -34,6 +39,8 @@ export type UploadItem = {
   file: File
   title: string
   mode: ProcessingMode
+  /** How many files were added together with this one. */
+  batchSize: number
   phase: UploadPhase
   /** 0 to 1, while `phase` is "uploading". */
   progress: number
@@ -77,7 +84,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const uploadOne = useCallback(
-    async (item: UploadItem) => {
+    async (item: UploadItem): Promise<boolean> => {
       const { localId, courseId, file, title, mode } = item
       let lecture: Lecture | null = null
       patch(localId, { phase: 'creating' })
@@ -111,14 +118,18 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
 
         patch(localId, { phase: 'done', progress: 1, finishedAt: Date.now() })
         void queryClient.invalidateQueries({ queryKey: queryKeys.lectures(courseId) })
-        toast.success('Upload complete', `"${title}" is now being processed.`)
+        // Several files at once get one message at the end instead of one each.
+        if (item.batchSize === 1) {
+          toast.success('Upload complete', `Processing of "${title}" starts by itself.`)
+        }
+        return true
       } catch (error) {
         const message = errorMessage(error, 'The upload failed. Please try again.')
         patch(localId, { phase: 'error', error: message })
         if (mounted.current) toast.error(`Couldn't upload "${title}"`, message)
         if (lecture) {
           // Don't leave a lecture without a file behind: it would still count
-          // towards the 20-lecture limit.
+          // towards the limit on lectures.
           try {
             await api.deleteLecture(lecture.lecture_id)
           } catch {
@@ -127,6 +138,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
           void queryClient.invalidateQueries({ queryKey: queryKeys.lectures(courseId) })
           void queryClient.invalidateQueries({ queryKey: queryKeys.courses })
         }
+        return false
       }
     },
     [patch, queryClient, toast],
@@ -135,16 +147,24 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
   const run = useCallback(async () => {
     if (running.current) return
     running.current = true
+    let uploadedTogether = 0
     try {
       while (mounted.current) {
         const next = queue.current.shift()
         if (!next) break
-        await uploadOne(next)
+        const uploaded = await uploadOne(next)
+        if (uploaded && next.batchSize > 1) uploadedTogether += 1
       }
     } finally {
       running.current = false
+      if (uploadedTogether > 0 && mounted.current) {
+        toast.success(
+          `${pluralize(uploadedTogether, 'lecture')} uploaded`,
+          'They are processed two at a time, in the order shown in the upload window. The rest wait in line and start by themselves.',
+        )
+      }
     }
-  }, [uploadOne])
+  }, [uploadOne, toast])
 
   const enqueue = useCallback<UploadsContextValue['enqueue']>(
     (courseId, files, mode) => {
@@ -154,6 +174,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
         file,
         title,
         mode,
+        batchSize: files.length,
         phase: 'waiting',
         progress: 0,
         lectureId: null,

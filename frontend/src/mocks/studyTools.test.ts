@@ -14,7 +14,7 @@ import type { LoginResponse, UploadResponse } from '@/api/types'
 import { buildUploadForm } from '@/api/upload'
 import { MOCK_API_URL } from '@/config'
 import { SAMPLE_COURSE_ID, SAMPLE_FAILED_LECTURE_ID, SAMPLE_LECTURE_ID } from './sampleData'
-import { MOCK_PER_SLIDE_MS, MOCK_QUEUE_MS, MOCK_STUDY_GUIDE_MS, mockFetch, mockSettings, mockUpload, resetMockServer } from './server'
+import { MOCK_PER_SLIDE_MS, MOCK_START_MS, MOCK_STUDY_GUIDE_MS, mockFetch, mockSettings, mockUpload, resetMockServer } from './server'
 import { sampleFlashcards, sampleQuestionBank } from './studySampleData'
 import { MOCK_FLASHCARDS_MS, MOCK_MAX_QUIZZES_PER_DAY, MOCK_QUIZ_MS, SAMPLE_QUIZ_ID } from './studyTools'
 
@@ -53,7 +53,7 @@ async function uploadedLecture(): Promise<string> {
   const file = new File(['%PDF-1.4 test'], 'week-1.pdf', { type: 'application/pdf' })
   await mockUpload(upload.url, buildUploadForm(upload.fields, file))
   await Promise.resolve()
-  now += MOCK_QUEUE_MS + 3 * MOCK_PER_SLIDE_MS + MOCK_STUDY_GUIDE_MS + 1
+  now += MOCK_START_MS + 3 * MOCK_PER_SLIDE_MS + MOCK_STUDY_GUIDE_MS + 1
   return lecture.lecture_id
 }
 
@@ -150,6 +150,99 @@ describe('flashcards', () => {
     const early = await call('PUT', `/lectures/${lectureId}/flashcards/progress`, { card_id: 'c01', state: 'known' })
     expect(early.status).toBe(404)
     expect(await errorCode(early)).toBe('flashcards_not_ready')
+  })
+})
+
+describe('asking before the lecture is ready', () => {
+  /** A lecture whose pretend processing has only just begun. */
+  async function lectureInProgress(): Promise<string> {
+    const response = await call('POST', '/lectures/upload', {
+      course_id: SAMPLE_COURSE_ID,
+      title: 'Week 2',
+      filename: 'week-2.pdf',
+      file_size: 13,
+    })
+    const { lecture, upload } = await json<UploadResponse>(response)
+    await mockUpload(upload.url, buildUploadForm(upload.fields, new File(['%PDF-1.4'], 'week-2.pdf', { type: 'application/pdf' })))
+    await Promise.resolve()
+    now += MOCK_START_MS + 100
+    return lecture.lecture_id
+  }
+  const finishLecture = () => {
+    now += 3 * MOCK_PER_SLIDE_MS + MOCK_STUDY_GUIDE_MS
+  }
+
+  it('queues flashcards and writes them when the lecture has finished processing', async () => {
+    const path = `/lectures/${await lectureInProgress()}/flashcards`
+    expect((await json<FlashcardsResponse>(await call('GET', path))).status).toBe('not_generated')
+    const asked = await call('POST', path)
+    expect(asked.status).toBe(202) // accepted, not refused with 409
+    expect(await json<FlashcardsResponse>(asked)).toMatchObject({ status: 'queued', cards: [] })
+    expect((await call('POST', path)).status).toBe(202) // asking again changes nothing
+    expect((await json<FlashcardsResponse>(await call('GET', path))).status).toBe('queued')
+
+    finishLecture()
+    expect((await json<FlashcardsResponse>(await call('GET', path))).status).toBe('generating')
+    now += MOCK_FLASHCARDS_MS
+    const ready = await json<FlashcardsResponse>(await call('GET', path))
+    expect(ready.status).toBe('ready')
+    expect(ready.cards).toHaveLength(6)
+  })
+
+  it('queues several quizzes one after another and starts them all when the lecture is ready', async () => {
+    const lectureId = await lectureInProgress()
+    const path = `/lectures/${lectureId}/quizzes`
+    const ids: string[] = []
+    for (const difficulty of ['easy', 'medium', 'hard']) {
+      const response = await call('POST', path, { difficulty, count: 5 })
+      expect(response.status).toBe(202)
+      const created = await json<CreateQuizResponse>(response)
+      expect(created.status).toBe('queued')
+      ids.push(created.quiz_id)
+      now += 10
+    }
+    const listed = async () => (await json<{ quizzes: QuizSummary[] }>(await call('GET', path))).quizzes
+    expect((await listed()).map((quiz) => quiz.status)).toEqual(['queued', 'queued', 'queued'])
+    const waiting = await json<Quiz>(await call('GET', `${path}/${ids[0]}`))
+    expect(waiting).toMatchObject({ status: 'queued', questions: [], result: null, generated_at: null })
+    expect((await call('POST', `${path}/${ids[0]}/submit`, { answers: {} })).status).toBe(409)
+
+    finishLecture()
+    expect((await listed()).map((quiz) => quiz.status)).toEqual(['generating', 'generating', 'generating'])
+    now += MOCK_QUIZ_MS
+    expect((await listed()).map((quiz) => quiz.status)).toEqual(['ready', 'ready', 'ready'])
+    const ready = await json<Quiz>(await call('GET', `${path}/${ids[2]}`))
+    expect(ready.difficulty).toBe('hard')
+    expect(ready.questions).toHaveLength(5)
+
+    // On a finished lecture a new quiz starts at once, also right after another one.
+    const first = await json<CreateQuizResponse>(await call('POST', path, { difficulty: 'easy', count: 5 }))
+    const second = await json<CreateQuizResponse>(await call('POST', path, { difficulty: 'easy', count: 5 }))
+    expect([first.status, second.status]).toEqual(['generating', 'generating'])
+    expect(await listed()).toHaveLength(5)
+  })
+
+  it('shows a waiting quiz as failed when its lecture fails', async () => {
+    const response = await call('POST', '/lectures/upload', {
+      course_id: SAMPLE_COURSE_ID,
+      title: 'Broken',
+      filename: 'this-will-fail.pdf',
+      file_size: 13,
+    })
+    const { lecture, upload } = await json<UploadResponse>(response)
+    await mockUpload(upload.url, buildUploadForm(upload.fields, new File(['%PDF-1.4'], 'this-will-fail.pdf', { type: 'application/pdf' })))
+    await Promise.resolve()
+    now += MOCK_START_MS + 100
+    const path = `/lectures/${lecture.lecture_id}/quizzes`
+    expect((await call('POST', path, { difficulty: 'easy', count: 5 })).status).toBe(202)
+    expect((await call('POST', `/lectures/${lecture.lecture_id}/flashcards`)).status).toBe(202)
+
+    now += 3 * MOCK_PER_SLIDE_MS // the sample failure has happened
+    const [quiz] = (await json<{ quizzes: QuizSummary[] }>(await call('GET', path))).quizzes
+    expect(quiz).toMatchObject({ status: 'failed', error_message: expect.stringContaining('could not be processed') })
+    const cards = await json<FlashcardsResponse>(await call('GET', `/lectures/${lecture.lecture_id}/flashcards`))
+    expect(cards.status).toBe('not_generated')
+    expect((await call('POST', path, { difficulty: 'easy', count: 5 })).status).toBe(409)
   })
 })
 

@@ -105,7 +105,7 @@ def test_flashcards_can_be_generated_for_an_existing_lecture(pipeline, bare_lect
     assert len(bedrock_runtime.requests) == calls + 1
 
 
-def test_flashcards_need_a_completed_lecture(pipeline, course):
+def test_study_tools_need_a_lecture_whose_pdf_has_arrived(pipeline, course):
     client, course_id = course
     lecture = pipeline.upload(client, course_id, make_pdf(["text"]))
     lecture_id = lecture["lecture_id"]

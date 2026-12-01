@@ -8,7 +8,7 @@ import { buildUploadForm } from '@/api/upload'
 import { MOCK_API_URL } from '@/config'
 import { slideLink, uniqueCitations } from '@/lib/tutor'
 import { SAMPLE_COURSE_ID, SAMPLE_FAILED_LECTURE_ID, SAMPLE_LECTURE_ID, sampleLecture, sampleSlides } from './sampleData'
-import { MOCK_PER_SLIDE_MS, MOCK_QUEUE_MS, MOCK_STUDY_GUIDE_MS, mockFetch, mockSettings, mockUpload, resetMockServer } from './server'
+import { MOCK_PER_SLIDE_MS, MOCK_START_MS, MOCK_STUDY_GUIDE_MS, mockFetch, mockSettings, mockUpload, resetMockServer } from './server'
 import { MOCK_TUTOR_DAILY_LIMIT, resetMockTutor } from './tutor'
 
 let now = Date.parse('2026-03-01T10:00:00Z')
@@ -141,7 +141,7 @@ describe('POST /chat in demo mode', () => {
     expect(tooEarly.status).toBe(409)
     expect(await errorCode(tooEarly)).toBe('lecture_not_ready')
 
-    now += MOCK_QUEUE_MS + 3 * MOCK_PER_SLIDE_MS + MOCK_STUDY_GUIDE_MS + 1
+    now += MOCK_START_MS + 3 * MOCK_PER_SLIDE_MS + MOCK_STUDY_GUIDE_MS + 1
     const reply = await ask('What is the arrival rate?', scope)
     expect(reply.answer).toMatch(/Sample answer \(demo mode\)/)
     expect(reply.citations).toEqual([{ lecture_id: lectureId, lecture_title: 'Queues', slide_number: 2 }])
