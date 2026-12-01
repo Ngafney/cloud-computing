@@ -1,0 +1,136 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * Design tokens. Colours are HSL triplets so Tailwind can add opacity.
+ * One accent colour, everything else is neutral.
+ */
+:root {
+  --bg: 0 0% 100%;
+  --bg-subtle: 240 9% 98%;
+  --surface: 0 0% 100%;
+  --muted: 240 6% 95%;
+  --border: 240 6% 90%;
+  --border-strong: 240 5% 80%;
+  --fg: 240 10% 11%;
+  --fg-muted: 240 4% 40%;
+  --fg-subtle: 240 4% 54%;
+
+  --primary: 243 55% 52%;
+  --primary-fg: 0 0% 100%;
+  --accent: 243 55% 48%;
+  --accent-soft: 243 80% 96%;
+  --ring: 243 70% 60%;
+
+  --success: 152 60% 27%;
+  --success-soft: 145 55% 94%;
+  --warning: 32 85% 32%;
+  --warning-soft: 42 95% 92%;
+  --danger: 0 65% 44%;
+  --danger-soft: 0 85% 96%;
+}
+
+.dark {
+  --bg: 240 6% 9%;
+  --bg-subtle: 240 7% 7%;
+  --surface: 240 5% 11.5%;
+  --muted: 240 5% 16%;
+  --border: 240 5% 19%;
+  --border-strong: 240 5% 30%;
+  --fg: 240 6% 93%;
+  --fg-muted: 240 5% 66%;
+  --fg-subtle: 240 4% 50%;
+
+  --primary: 243 58% 60%;
+  --primary-fg: 0 0% 100%;
+  --accent: 243 90% 80%;
+  --accent-soft: 243 40% 20%;
+  --ring: 243 85% 72%;
+
+  --success: 148 55% 62%;
+  --success-soft: 150 40% 14%;
+  --warning: 40 90% 62%;
+  --warning-soft: 38 55% 14%;
+  --danger: 0 85% 72%;
+  --danger-soft: 0 45% 16%;
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+    font-feature-settings: 'cv11', 'ss03';
+  }
+
+  body {
+    @apply bg-background font-sans text-foreground antialiased;
+    font-size: 15px;
+    line-height: 1.55;
+  }
+
+  /* One consistent, clearly visible keyboard focus style everywhere. */
+  :focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background-color: hsl(var(--primary) / 0.22);
+  }
+
+  /* Stop the page behind an open modal from scrolling. */
+  html:has(dialog[open]) {
+    overflow: hidden;
+  }
+
+  dialog::backdrop {
+    background-color: rgb(0 0 0 / 0.45);
+  }
+}
+
+@layer utilities {
+  /*
+   * Full screen height. "dvh" follows the real visible height on phones (where
+   * the address bar comes and goes). Browsers that don't know it use "vh".
+   */
+  .h-viewport {
+    height: 100vh;
+    height: 100dvh;
+  }
+
+  .min-h-viewport {
+    min-height: 100vh;
+    min-height: 100dvh;
+  }
+
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: hsl(var(--border-strong)) transparent;
+  }
+}
+
+/* KaTeX: let long display formulas scroll sideways instead of overflowing. */
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25rem 0;
+}
+
+.katex {
+  font-size: 1.08em;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -6,25 +6,26 @@ Status values: `todo` · `in progress (name)` · `done`
 ## Setup (SPEC.md §20): do this first
 | Task | Status | Notes |
 |---|---|---|
-| Verify AWS account permissions | todo | Owner only (AWS access) |
-| Confirm Bedrock access to Nova Lite + Titan Embeddings V2 | todo | Owner only |
-| Set an AWS Budget alert ($5 / $10 / $15) | todo | Owner only |
-| Single-slide multimodal inference test (tokens + latency) | todo | |
-| Minimal end-to-end pipeline for a 5-slide PDF | todo | |
+| Verify AWS account permissions | done | Lab blocks API Gateway, DynamoDB, SQS, Cognito, CloudFront (see docs/AWS-SETUP.md) |
+| Confirm Bedrock access to Nova Lite | done | `us.amazon.nova-lite-v1:0` works from CloudShell |
+| Budget alert | n/a | Lab has no Budgets; watch "Used $X of $75" + app's $2/day limit |
+| Single-slide multimodal inference test (tokens + latency) | todo | Owner: `scripts/bedrock_smoke_test.py` in CloudShell |
+| Minimal end-to-end pipeline for a 5-slide PDF | todo | Owner: deploy, then `scripts/try_pipeline.py` |
 
 ## P0: required MVP
+Code for all P0 items is written and tested offline (299 backend + 64 frontend tests). Each row becomes "done" only after it is verified on the deployed app.
 | Task | Status | Notes |
 |---|---|---|
-| Course dashboard | todo | |
-| PDF upload (presigned S3 URL) | todo | |
-| Async slide processing (S3 → SQS → Lambda) | todo | |
-| Multimodal Bedrock inference | todo | |
-| Slide-by-slide explanations | todo | |
-| Comprehensive study guide | todo | |
-| Original PDF viewer | todo | |
-| Persistent generated content | todo | |
-| Basic access protection | todo | |
-| Cost and latency logging | todo | |
+| Course dashboard | built, not deployed | |
+| PDF upload (presigned S3 URL) | built, not deployed | |
+| Async slide processing (S3 → Lambda, self-chaining batches) | built, not deployed | SQS blocked, see backend/README.md |
+| Multimodal Bedrock inference | built, not deployed | text / multimodal / hybrid modes |
+| Slide-by-slide explanations | built, not deployed | |
+| Comprehensive study guide | built, not deployed | |
+| Original PDF viewer | built, not deployed | |
+| Persistent generated content | built, not deployed | + duplicate-upload reuse |
+| Basic access protection | built, not deployed | own login (Cognito blocked) |
+| Cost and latency logging | built, not deployed | Settings → metrics table + CSV |
 
 ## P1: if time allows
 | Task | Status | Notes |
@@ -34,7 +35,7 @@ Status values: `todo` · `in progress (name)` · `done`
 | Lecture-specific AI tutor | todo | |
 | Course-wide AI tutor | todo | |
 | Semantic retrieval | todo | |
-| Hybrid processing | todo | |
+| Hybrid processing | built, not deployed | heuristic needs the §13 experiment |
 | Processing performance comparison | todo | |
 | Study material export | todo | |
 

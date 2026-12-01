@@ -1,0 +1,2 @@
+# The built frontend is copied here by scripts/build_web (from frontend/dist).
+dist/

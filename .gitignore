@@ -9,6 +9,10 @@ dist/
 build/
 __pycache__/
 .venv/
+.venv-*/
+.aws-sam/
+.pytest_cache/
+frontend/public/pdfjs/
 
 # OS / editor
 .DS_Store

@@ -1,0 +1,2 @@
+# The website function uses only the Python standard library.
+# This file exists so `sam build` has a manifest to read.

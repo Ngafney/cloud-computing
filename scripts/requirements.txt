@@ -1,0 +1,7 @@
+# For the scripts in this folder (run on your computer or in AWS CloudShell):
+#     pip install -r scripts/requirements.txt
+boto3==1.44.15
+# Same version as the Lambda package (backend/src/requirements.txt).
+PyMuPDF==1.26.0
+# Optional: try_pipeline.py falls back to the standard library without it.
+requests==2.34.2

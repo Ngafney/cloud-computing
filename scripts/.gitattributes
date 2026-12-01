@@ -1,0 +1,2 @@
+# Shell scripts must keep Unix line endings, or bash in CloudShell cannot run them.
+*.sh text eol=lf

@@ -1,0 +1,156 @@
+"""All configuration, read once from environment variables.
+
+Every limit, model ID and price lives here so nothing is hardcoded elsewhere.
+The SAM template (template.yaml) sets these variables from stack parameters.
+"""
+from __future__ import annotations
+
+import math
+import os
+from dataclasses import dataclass
+from typing import Mapping, Optional
+
+PROCESSING_MODES = ("text", "multimodal", "hybrid")
+
+# Lambda stops a chain of self-invocations after roughly 16 hops (recursive loop
+# detection). One lecture = 1 start + N batches + 1 finalize, so we never plan
+# more than this many batch hops and keep the rest as head-room.
+MAX_BATCH_HOPS = 8
+
+
+def _str(env: Mapping[str, str], name: str, default: str) -> str:
+    value = env.get(name)
+    return value.strip() if value and value.strip() else default
+
+
+def _int(env: Mapping[str, str], name: str, default: int) -> int:
+    try:
+        return int(float(_str(env, name, str(default))))
+    except ValueError:
+        return default
+
+
+def _float(env: Mapping[str, str], name: str, default: float) -> float:
+    try:
+        return float(_str(env, name, str(default)))
+    except ValueError:
+        return default
+
+
+@dataclass(frozen=True)
+class Config:
+    # --- AWS resources -----------------------------------------------------
+    data_bucket: str = "studypartner-local"
+    process_function_name: str = ""
+    region: str = "us-east-1"
+
+    # --- Models ------------------------------------------------------------
+    bedrock_model_id: str = "us.amazon.nova-lite-v1:0"   # multimodal slides
+    text_model_id: str = "us.amazon.nova-lite-v1:0"      # text slides + study guide
+    # USD per 1,000 tokens. Verify on https://aws.amazon.com/bedrock/pricing/
+    price_input_per_1k_usd: float = 0.00006
+    price_output_per_1k_usd: float = 0.00024
+    slide_max_output_tokens: int = 2000
+    guide_max_output_tokens: int = 5000
+    temperature: float = 0.2
+
+    # --- Spending and usage limits ------------------------------------------
+    daily_budget_usd: float = 2.0
+    max_slides_per_pdf: int = 50
+    max_pdf_mb: int = 25
+    max_lectures_per_user: int = 20
+    max_courses_per_user: int = 30
+    max_active_lectures_per_user: int = 2   # lectures being processed at the same time
+
+    # --- Processing ---------------------------------------------------------
+    default_processing_mode: str = "multimodal"
+    slides_per_batch: int = 5
+    image_max_px: int = 1024
+    jpeg_quality: int = 80
+    slide_text_max_chars: int = 6000        # extracted text sent to the model
+    guide_input_max_chars: int = 60000      # slide notes sent for the study guide
+    hybrid_threshold: int = 2               # complexity score that triggers multimodal
+
+    # --- Reliability --------------------------------------------------------
+    bedrock_max_retries: int = 4            # retries after the first attempt
+    bedrock_read_timeout_s: int = 120
+    json_max_retries: int = 1               # extra attempts when the model returns bad JSON
+    max_attempts: int = 3                   # per stage; Lambda async retries twice (= 3 runs)
+    min_remaining_ms: int = 150_000         # hand the rest of a batch over below this
+    stale_processing_s: int = 4500          # no progress for this long => lecture failed
+
+    # --- Sign-in ------------------------------------------------------------
+    token_ttl_s: int = 12 * 3600
+    max_failed_logins: int = 10
+    login_lockout_s: int = 15 * 60
+
+    # --- Presigned URLs -----------------------------------------------------
+    upload_url_expires_s: int = 300
+    download_url_expires_s: int = 300
+
+    @property
+    def max_pdf_bytes(self) -> int:
+        return self.max_pdf_mb * 1024 * 1024
+
+    def batch_size_for(self, slide_count: int) -> int:
+        """Slides per invocation: SLIDES_PER_BATCH, raised for big decks so the
+        chain of self-invocations stays short (see MAX_BATCH_HOPS)."""
+        return max(1, self.slides_per_batch, math.ceil(max(0, slide_count) / MAX_BATCH_HOPS))
+
+    def model_for(self, method: str) -> str:
+        """Model used for one slide processed with the given method."""
+        return self.bedrock_model_id if method == "multimodal" else self.text_model_id
+
+    def model_label(self, processing_mode: str) -> str:
+        """The `metrics.model_id` string for a lecture in the given mode."""
+        if processing_mode == "text":
+            return self.text_model_id
+        if processing_mode == "multimodal" or self.text_model_id == self.bedrock_model_id:
+            return self.bedrock_model_id
+        return f"{self.bedrock_model_id},{self.text_model_id}"
+
+    @classmethod
+    def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "Config":
+        env = os.environ if env is None else env
+        d = cls()
+        mode = _str(env, "DEFAULT_PROCESSING_MODE", d.default_processing_mode).lower()
+        if mode not in PROCESSING_MODES:
+            mode = d.default_processing_mode
+        model_id = _str(env, "BEDROCK_MODEL_ID", d.bedrock_model_id)
+        return cls(
+            data_bucket=_str(env, "DATA_BUCKET", d.data_bucket),
+            process_function_name=_str(env, "PROCESS_FUNCTION_NAME", d.process_function_name),
+            region=_str(env, "AWS_REGION", _str(env, "AWS_DEFAULT_REGION", d.region)),
+            bedrock_model_id=model_id,
+            text_model_id=_str(env, "TEXT_MODEL_ID", model_id),
+            price_input_per_1k_usd=_float(env, "PRICE_INPUT_PER_1K_USD", d.price_input_per_1k_usd),
+            price_output_per_1k_usd=_float(env, "PRICE_OUTPUT_PER_1K_USD", d.price_output_per_1k_usd),
+            slide_max_output_tokens=_int(env, "SLIDE_MAX_OUTPUT_TOKENS", d.slide_max_output_tokens),
+            guide_max_output_tokens=_int(env, "GUIDE_MAX_OUTPUT_TOKENS", d.guide_max_output_tokens),
+            temperature=_float(env, "MODEL_TEMPERATURE", d.temperature),
+            daily_budget_usd=_float(env, "DAILY_BUDGET_USD", d.daily_budget_usd),
+            max_slides_per_pdf=_int(env, "MAX_SLIDES_PER_PDF", d.max_slides_per_pdf),
+            max_pdf_mb=_int(env, "MAX_PDF_MB", d.max_pdf_mb),
+            max_lectures_per_user=_int(env, "MAX_LECTURES_PER_USER", d.max_lectures_per_user),
+            max_courses_per_user=_int(env, "MAX_COURSES_PER_USER", d.max_courses_per_user),
+            max_active_lectures_per_user=_int(
+                env, "MAX_ACTIVE_LECTURES_PER_USER", d.max_active_lectures_per_user),
+            default_processing_mode=mode,
+            slides_per_batch=max(1, _int(env, "SLIDES_PER_BATCH", d.slides_per_batch)),
+            image_max_px=max(256, _int(env, "IMAGE_MAX_PX", d.image_max_px)),
+            jpeg_quality=_int(env, "JPEG_QUALITY", d.jpeg_quality),
+            slide_text_max_chars=_int(env, "SLIDE_TEXT_MAX_CHARS", d.slide_text_max_chars),
+            guide_input_max_chars=_int(env, "GUIDE_INPUT_MAX_CHARS", d.guide_input_max_chars),
+            hybrid_threshold=_int(env, "HYBRID_THRESHOLD", d.hybrid_threshold),
+            bedrock_max_retries=_int(env, "BEDROCK_MAX_RETRIES", d.bedrock_max_retries),
+            bedrock_read_timeout_s=_int(env, "BEDROCK_READ_TIMEOUT_S", d.bedrock_read_timeout_s),
+            json_max_retries=_int(env, "JSON_MAX_RETRIES", d.json_max_retries),
+            max_attempts=max(1, _int(env, "MAX_ATTEMPTS", d.max_attempts)),
+            min_remaining_ms=_int(env, "MIN_REMAINING_MS", d.min_remaining_ms),
+            stale_processing_s=_int(env, "STALE_PROCESSING_S", d.stale_processing_s),
+            token_ttl_s=_int(env, "TOKEN_TTL_S", d.token_ttl_s),
+            max_failed_logins=_int(env, "MAX_FAILED_LOGINS", d.max_failed_logins),
+            login_lockout_s=_int(env, "LOGIN_LOCKOUT_S", d.login_lockout_s),
+            upload_url_expires_s=_int(env, "UPLOAD_URL_EXPIRES_S", d.upload_url_expires_s),
+            download_url_expires_s=_int(env, "DOWNLOAD_URL_EXPIRES_S", d.download_url_expires_s),
+        )

@@ -1,0 +1,31 @@
+# Settings for the AWS SAM CLI. Only the repo owner deploys (see AGENTS.md).
+#
+# Deploy order (run from the repo root, e.g. in AWS CloudShell):
+#   1. scripts/build_web.sh     build the frontend into web/dist
+#   2. sam build                package the three Lambda functions
+#   3. sam deploy               shows the changes and asks before applying them
+#
+# No AWS profile is set here on purpose: CloudShell already has credentials.
+# On your own computer use `sam deploy --profile <name>` or set AWS_PROFILE.
+version = 0.1
+
+[default.global.parameters]
+# Must stay lowercase: the stack name is part of the S3 bucket name.
+stack_name = "studypartner"
+region = "us-east-1"
+
+[default.build.parameters]
+cached = true
+parallel = true
+
+[default.validate.parameters]
+lint = true
+
+[default.deploy.parameters]
+capabilities = "CAPABILITY_IAM"
+resolve_s3 = true
+s3_prefix = "studypartner"
+confirm_changeset = true
+# Only if the account cannot create IAM roles: reuse an existing Lambda role
+# (it needs the permissions listed in backend/README.md).
+# parameter_overrides = "ExecutionRoleArn=arn:aws:iam::<ACCOUNT_ID>:role/<ROLE_NAME>"
