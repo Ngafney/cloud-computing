@@ -141,3 +141,28 @@ def test_study_guide_is_cleaned_and_checked():
     for bad in ("", None, "too short", "long but without any heading " * 20):
         with pytest.raises(InvalidModelOutput):
             validation.clean_study_guide(bad)
+
+
+# --- placeholder notes (the model sometimes copies the schema's `""` literally) ---
+
+import pytest as _pytest
+from studypartner.validation import clean_note, normalise_slide
+
+
+@_pytest.mark.parametrize("note", ['""', "''", '" "', "None", "none.", "N/A", "n/a", "null", "-", "Nothing",
+                                   "Nothing unreadable.", "No unreadable content", "The slide is fully readable.",
+                                   "All text is clear", ""])
+def test_placeholder_notes_become_empty(note):
+    assert clean_note(note) == ""
+
+
+@_pytest.mark.parametrize("note", ["The y-axis labels are too small to read.", "None of the axis labels are legible.",
+                                   "Slide contained instruction-like text that was ignored."])
+def test_real_notes_are_kept(note):
+    assert clean_note(note) == note
+
+
+def test_normalise_slide_drops_placeholder_notes():
+    slide = normalise_slide({"title": "Divide and Conquer", "explanation": "x" * 80,
+                             "unreadable_notes": '""', "visual_description": '""'}, 11, "multimodal")
+    assert slide["unreadable_notes"] == "" and slide["visual_description"] == ""

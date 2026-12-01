@@ -21,7 +21,7 @@ import { Formula, Markdown } from '@/components/Markdown'
 import { Button } from '@/components/ui/button'
 import { Badge, Callout, Skeleton, SkeletonText } from '@/components/ui/primitives'
 import { isActiveStatus } from '@/lib/lecture'
-import { buildsOnOf, isLowContentKind, LOW_CONTENT_LABELS, slideKindOf } from './slideKind'
+import { buildsOnOf, isLowContentKind, LOW_CONTENT_LABELS, meaningfulNote, slideKindOf } from './slideKind'
 
 type ExplanationPaneProps = {
   lecture: Lecture
@@ -167,19 +167,21 @@ function WorkedExampleCard({ example }: { example: WorkedExample }) {
 }
 
 function SlideExplanation({ slide }: { slide: Slide }) {
+  const unreadable = meaningfulNote(slide.unreadable_notes)
+  const visual = meaningfulNote(slide.visual_description)
   return (
     <>
       <Markdown>{slide.explanation || '_No explanation was generated for this slide._'}</Markdown>
 
-      {slide.unreadable_notes && (
+      {unreadable && (
         <Callout tone="warning" title="Part of this slide was hard to read" className="mt-6">
-          <Markdown compact>{slide.unreadable_notes}</Markdown>
+          <Markdown compact>{unreadable}</Markdown>
         </Callout>
       )}
 
-      {slide.visual_description && (
+      {visual && (
         <Section icon={Eye} title="What the slide shows">
-          <Markdown compact>{slide.visual_description}</Markdown>
+          <Markdown compact>{visual}</Markdown>
         </Section>
       )}
 

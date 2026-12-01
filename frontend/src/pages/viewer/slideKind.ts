@@ -37,6 +37,19 @@ export function buildsOnOf(slide: Pick<Slide, 'slide_kind' | 'builds_on' | 'slid
   return target >= 1 && target < slide.slide_number ? target : null
 }
 
+const PLACEHOLDER_NOTE =
+  /^[\s"'`“”‘’.\-–—_*()[\]]*(none|n\/?a|null|nil|nothing|empty|no|not\s+applicable|empty\s+string|no(thing)?\s+(was\s+|is\s+)?(unreadable|ambiguous|hard\s+to\s+read)(\s+content)?|all\s+(content|text)\s+(is|was)\s+(clear|readable)|(the\s+)?slide\s+(is|was)\s+(fully\s+|completely\s+)?(clear|readable|legible))?[\s"'`“”‘’.\-–—_*()[\]!]*$/i
+
+/**
+ * The note to show, or "" when the model only wrote a placeholder such as `""`,
+ * "none" or "N/A". Slides processed before the backend cleaned these up still
+ * contain them, so the viewer filters them too (mirrors validation.clean_note).
+ */
+export function meaningfulNote(note: string | null | undefined): string {
+  const text = (note ?? '').trim()
+  return PLACEHOLDER_NOTE.test(text) ? '' : text
+}
+
 /** A few words for screen readers and tooltips on a slide thumbnail, or "" for an ordinary slide. */
 export function thumbnailHint(slide: Pick<Slide, 'slide_kind' | 'builds_on' | 'slide_number'> | undefined): string {
   const kind = slideKindOf(slide)

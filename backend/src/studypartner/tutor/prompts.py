@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from ..prompts import new_marker_id
+from ..validation import clean_note
 
 NOT_FROM_MATERIALS_LABEL = "**Not from your lecture materials:**"
 
@@ -112,7 +113,7 @@ def slide_notes(slide: Dict[str, Any], max_chars: int) -> str:
         extras.append("Key takeaways: " + " | ".join(_one_line(item, 220) for item in takeaways))
     if slide.get("visual_description"):
         extras.append("What the slide shows: " + _one_line(slide["visual_description"], 500))
-    if slide.get("unreadable_notes"):
+    if clean_note(slide.get("unreadable_notes") or ""):
         extras.append("Unreadable or ambiguous: " + _one_line(slide["unreadable_notes"], 300))
 
     # The explanation gets whatever room the structured fields leave.

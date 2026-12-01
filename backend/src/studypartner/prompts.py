@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import secrets
 from typing import Any, Dict, List, Optional
+from .validation import clean_note
 
 # Bump this whenever the prompts or the slide handling change what gets stored for
 # a lecture. It is part of the deduplication key (handlers/process.py), so a file
@@ -67,8 +68,8 @@ Reply with ONE JSON object and nothing else: no code fences, no text before or a
   "worked_examples": [{"title": "...", "problem": "...", "steps": ["...", "..."], "answer": "...", "source": "lecture" or "supplemental"}],
   "key_takeaways": ["2-4 short points"],
   "questions": ["1-2 questions about this slide"],
-  "visual_description": "one or two sentences on what the graph/diagram/table shows, or \"\" if there is no meaningful visual",
-  "unreadable_notes": "\"\" unless part of the slide was ambiguous or unreadable"
+  "visual_description": "one or two sentences on what the graph/diagram/table shows, or an empty string if there is no meaningful visual",
+  "unreadable_notes": "leave this as an empty string when everything is readable (the usual case); otherwise say which part could not be read"
 }
 Use empty lists or empty strings when a field does not apply.
 """ + _JSON_RULES
@@ -101,8 +102,8 @@ Reply with ONE JSON object and nothing else: no code fences, no text before or a
   "worked_examples": [{"title": "...", "problem": "...", "steps": ["...", "..."], "answer": "...", "source": "lecture" or "supplemental"}],
   "key_takeaways": [],
   "questions": [],
-  "visual_description": "one sentence on what was added visually, or \"\" if nothing visual is new",
-  "unreadable_notes": "\"\" unless part of the slide was ambiguous or unreadable"
+  "visual_description": "one sentence on what was added visually, or an empty string if nothing visual is new",
+  "unreadable_notes": "leave this as an empty string when everything is readable (the usual case); otherwise say which part could not be read"
 }
 Use empty lists or empty strings when a field does not apply, which is the usual case here.
 """ + _JSON_RULES
@@ -337,7 +338,7 @@ def _note_lines(slide: Dict[str, Any], explanation_chars: int, label: str = "Exp
         lines.append("Key takeaways: " + " | ".join(_one_line(t, 200) for t in takeaways))
     if slide.get("visual_description"):
         lines.append("Visual: " + _one_line(slide["visual_description"], 300))
-    if slide.get("unreadable_notes"):
+    if clean_note(slide.get("unreadable_notes") or ""):
         lines.append("Unreadable or ambiguous: " + _one_line(slide["unreadable_notes"], 300))
     return lines
 

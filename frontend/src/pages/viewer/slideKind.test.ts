@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Slide } from '@/api/types'
-import { buildsOnOf, isLowContentKind, LOW_CONTENT_LABELS, slideKindOf, thumbnailHint } from './slideKind'
+import { buildsOnOf, isLowContentKind, LOW_CONTENT_LABELS, meaningfulNote, slideKindOf, thumbnailHint } from './slideKind'
 
 /** A slide as the API returned it before `slide_kind` and `builds_on` existed. */
 const oldSlide: Slide = {
@@ -76,5 +76,18 @@ describe('thumbnailHint', () => {
     expect(thumbnailHint({ slide_number: 4, slide_kind: 'section' })).toBe('section divider')
     expect(thumbnailHint({ slide_number: 9, slide_kind: 'filler' })).toBe('no new material')
     expect(thumbnailHint({ slide_number: 2, slide_kind: 'content' })).toBe('')
+  })
+})
+
+describe('meaningfulNote', () => {
+  it.each(['""', "''", 'None', 'n/a', 'null', 'Nothing unreadable.', 'The slide is fully readable.', '', undefined, null])(
+    'hides the placeholder %s',
+    (note) => {
+      expect(meaningfulNote(note)).toBe('')
+    },
+  )
+  it('keeps a real note', () => {
+    expect(meaningfulNote('  The y-axis labels are too small to read. ')).toBe('The y-axis labels are too small to read.')
+    expect(meaningfulNote('None of the axis labels are legible.')).toBe('None of the axis labels are legible.')
   })
 })

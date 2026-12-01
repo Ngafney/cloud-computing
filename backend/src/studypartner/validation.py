@@ -318,9 +318,26 @@ def normalise_slide(data: Any, slide_number: int, processing_method: str, *,
             data.get("worked_examples"), limits["worked_examples"], limits["supplemental_examples"]),
         "key_takeaways": _string_list(data.get("key_takeaways"), limits["key_takeaways"]),
         "questions": _string_list(data.get("questions"), limits["questions"]),
-        "visual_description": _markdown(data.get("visual_description")),
-        "unreadable_notes": _markdown(data.get("unreadable_notes")),
+        "visual_description": clean_note(_markdown(data.get("visual_description"))),
+        "unreadable_notes": clean_note(_markdown(data.get("unreadable_notes"))),
     }
+
+
+# Things the model writes when it means "nothing was unreadable". Nova sometimes
+# copies the schema example `""` literally, which used to show a false warning.
+_EMPTY_NOTE = re.compile(
+    r"""^[\s"'`“”‘’.\-–—_*()\[\]]*
+        (none|n/?a|null|nil|nothing|empty|no|not\s+applicable|empty\s+string|
+         no(thing)?\s+(was\s+|is\s+)?(unreadable|ambiguous|hard\s+to\s+read)(\s+content)?|
+         all\s+(content|text)\s+(is|was)\s+(clear|readable)|
+         (the\s+)?slide\s+(is|was)\s+(fully\s+|completely\s+)?(clear|readable|legible))?
+        [\s"'`“”‘’.\-–—_*()\[\]!]*$""",
+    re.IGNORECASE | re.VERBOSE)
+
+
+def clean_note(note: str) -> str:
+    """'' for placeholder notes ("", none, n/a, "nothing unreadable", ...), else the note."""
+    return "" if _EMPTY_NOTE.match(note or "") else note
 
 
 def parse_slide(model_text: Any, slide_number: int, processing_method: str, *,
