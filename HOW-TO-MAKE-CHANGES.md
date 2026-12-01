@@ -26,7 +26,7 @@ You can use **Claude** or **Codex**. They follow the same rules, which are in [A
    - *"Explain how the upload feature works."*
 4. Answer any questions the AI asks. Reply the way you'd talk to a person.
 5. When it's done, make sure it **opens a pull request**. A pull request is a proposal: "here's my change, please approve it." If it hasn't opened one, ask it to.
-6. Send the pull request link to the project owner. Changes only reach the main version after someone approves them.
+6. Open the pull request on GitHub, look over the description, and click **Merge pull request**. No approval is needed, so you can merge your own changes. If you're unsure about a change, ask a teammate to look at it first.
 
 ## About AWS (the cloud account)
 - The app runs on the **owner's AWS account**, and we have a **$20 total budget**.
@@ -37,5 +37,5 @@ You can use **Claude** or **Codex**. They follow the same rules, which are in [A
 - **One change per session.** Small requests work much better than huge ones.
 - **Be specific.** "Make the title bigger and dark blue" works better than "make it look nicer."
 - **Avoid collisions.** If two people change the same feature at the same time, their changes can conflict. Use PROGRESS.md to call dibs.
-- **You can't break anything.** Nothing reaches the main version until it's approved.
+- **Mistakes can be undone.** Every merged pull request has a **Revert** button on GitHub that undoes it.
 - **Stuck?** Ask the AI: *"Explain what you did in simple terms"* or *"Undo that."*
