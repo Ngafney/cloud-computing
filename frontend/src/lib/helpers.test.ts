@@ -4,6 +4,7 @@ import {
   formatCost,
   formatDuration,
   formatRelative,
+  greeting,
   pluralize,
   titleFromFilename,
 } from './format'
@@ -38,6 +39,16 @@ describe('format helpers', () => {
     expect(formatRelative('2026-01-10T09:00:00Z', now)).toBe('3 hours ago')
     expect(formatRelative('2026-01-08T12:00:00Z', now)).toBe('2 days ago')
     expect(formatRelative(null, now)).toBe('–')
+  })
+
+  it('greets by the time of day', () => {
+    const at = (hour: number) => greeting(new Date(2026, 0, 10, hour, 30))
+    expect(at(5)).toBe('Good morning')
+    expect(at(11)).toBe('Good morning')
+    expect(at(12)).toBe('Good afternoon')
+    expect(at(17)).toBe('Good afternoon')
+    expect(at(18)).toBe('Good evening')
+    expect(at(2)).toBe('Good evening')
   })
 
   it('pluralises and builds titles from file names', () => {

@@ -32,6 +32,7 @@ Status values: `todo` · `in progress (name)` · `built, not deployed` · `live,
 ## Improvements from user testing
 | Task | Status | Notes |
 |---|---|---|
+| Simpler navigation (lecture-centric: Slides / Study guide / Flashcards / Quiz / Ask tutor on one lecture page) | built, not deployed | ND logo + navy accent; screenshots in docs/screenshots/ |
 | Skip title / section / filler slides (no AI call) | built, not deployed | merged in PR #5 |
 | Animation builds: explain only what's new | built, not deployed | compares text + a tiny image of each slide (PR #5) |
 | Shorter, proportional explanations | built, not deployed | PR #5. Only new uploads use the new prompts |
@@ -57,12 +58,12 @@ Status values: `todo` · `in progress (name)` · `built, not deployed` · `live,
 | README with setup and deploy instructions | done | `docs/AWS-SETUP.md`, `backend/README.md`, `frontend/README.md` |
 | Environment variable template | done | `.env.example`, `frontend/.env.example` |
 | Cleanup instructions | done | end of `docs/AWS-SETUP.md` |
-| Architecture diagram of the deployed system | todo | |
-| AWS service inventory | todo | the "AWS Academy constraints" table in backend/README.md is a start |
+| Architecture diagram of the deployed system | done | docs/architecture.svg / .png + docs/ARCHITECTURE.md |
+| AWS service inventory | done | table in docs/ARCHITECTURE.md |
 | Cost and latency measurements | todo | from the metrics CSV after real use |
 | Processing-mode comparison results (§13) | todo | |
 | Scaling to 10,000 users estimate (§14) | todo | based on measured costs |
-| Known limitations and future work | todo | |
+| Known limitations and future work | todo | start from "known gaps" in docs/ARCHITECTURE.md (e.g. functions can read the whole bucket incl. `db/`) |
 | List of AI coding tools used | todo | Claude Code (Opus 5.5, with Fable 5.2 subagents); add Codex if teammates use it |
 
 ## AWS spend log

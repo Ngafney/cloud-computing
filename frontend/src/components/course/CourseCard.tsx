@@ -4,6 +4,7 @@ import type { Course } from '@/api/types'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/primitives'
 import { formatRelative, pluralize } from '@/lib/format'
+import { coursePath } from '@/lib/routes'
 
 type CourseCardProps = {
   course: Course
@@ -21,7 +22,7 @@ export function CourseCard({ course, onEdit, onDelete }: CourseCardProps) {
         <div className="min-w-0 flex-1">
           <h3 className="truncate text-[15px] font-semibold text-foreground">
             {/* The link stretches over the whole card, so the card is one big target. */}
-            <Link to={`/courses/${course.course_id}`} className="rounded after:absolute after:inset-0 after:rounded-xl">
+            <Link to={coursePath(course.course_id)} className="rounded after:absolute after:inset-0 after:rounded-xl">
               {course.name}
             </Link>
           </h3>

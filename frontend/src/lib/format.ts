@@ -75,3 +75,11 @@ export function titleFromFilename(filename: string): string {
   if (!base) return 'Untitled lecture'
   return base.charAt(0).toUpperCase() + base.slice(1)
 }
+
+/** "Good morning", "Good afternoon" or "Good evening", by the clock on this device. */
+export function greeting(now: Date = new Date()): string {
+  const hour = now.getHours()
+  if (hour >= 5 && hour < 12) return 'Good morning'
+  if (hour >= 12 && hour < 18) return 'Good afternoon'
+  return 'Good evening'
+}

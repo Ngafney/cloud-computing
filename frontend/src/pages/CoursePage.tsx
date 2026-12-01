@@ -1,59 +1,94 @@
-import { ChevronRight, Pencil, SearchX, Trash2 } from 'lucide-react'
-import { lazy, Suspense, useState } from 'react'
-import { Link, Navigate, NavLink, useNavigate, useParams } from 'react-router-dom'
+import { AlertCircle, ArrowLeft, Loader2, MessagesSquare, MoreHorizontal, Pencil, SearchX, Trash2, UploadCloud, X } from 'lucide-react'
+import { useRef, useState } from 'react'
+import { Link, Navigate, useNavigate, useParams } from 'react-router-dom'
 import { errorMessage } from '@/api/errors'
-import { useCourse } from '@/api/queries'
+import { useCourse, useCourseLectures } from '@/api/queries'
+import type { Lecture } from '@/api/types'
 import { CourseFormDialog } from '@/components/course/CourseFormDialog'
 import { DeleteCourseDialog } from '@/components/course/DeleteCourseDialog'
+import { DeleteLectureDialog } from '@/components/lecture/DeleteLectureDialog'
+import { LectureRow } from '@/components/lecture/LectureRow'
+import { UploadPanel, type UploadPanelHandle } from '@/components/lecture/UploadPanel'
 import { Button, buttonClasses } from '@/components/ui/button'
-import { Callout, EmptyState, PageContainer, Skeleton, SkeletonText } from '@/components/ui/primitives'
-import { cn } from '@/lib/cn'
+import { Menu } from '@/components/ui/menu'
+import { Callout, Card, EmptyState, PageContainer, Skeleton } from '@/components/ui/primitives'
+import { useUploads, type UploadItem } from '@/features/uploads'
+import { pluralize } from '@/lib/format'
 import { useDocumentTitle } from '@/lib/hooks'
-import { LecturesTab } from './course/LecturesTab'
-import { OverviewTab } from './course/OverviewTab'
+import { isActiveStatus } from '@/lib/lecture'
+import { courseTutorPath } from '@/lib/routes'
 
-// Loaded on demand: it brings the Markdown and maths renderer with it.
-const StudyGuideTab = lazy(() => import('./course/StudyGuideTab'))
-const TutorTab = lazy(() => import('./course/TutorTab'))
-// Loaded on demand for the same reason.
-const FlashcardsTab = lazy(() => import('./course/FlashcardsTab'))
-const QuizTab = lazy(() => import('./course/QuizTab'))
-
-const TABS = [
-  { slug: 'overview', label: 'Overview' },
-  { slug: 'lectures', label: 'Lectures' },
-  { slug: 'study-guide', label: 'Study Guide' },
-  { slug: 'flashcards', label: 'Flashcards' },
-  { slug: 'quiz', label: 'Practice Quiz' },
-  { slug: 'tutor', label: 'AI Tutor' },
-] as const
-
-type TabSlug = (typeof TABS)[number]['slug']
-
-function isTab(value: string | undefined): value is TabSlug {
-  return TABS.some((tab) => tab.slug === value)
+/** Files on their way to this course that don't have a lecture row yet, or that failed before getting one. */
+function PendingUploads({ items, onDismiss }: { items: UploadItem[]; onDismiss: (localId: string) => void }) {
+  if (items.length === 0) return null
+  return (
+    <ul className="mb-3 space-y-2" aria-label="Uploads in progress">
+      {items.map((item) => (
+        <li
+          key={item.localId}
+          className="flex items-start gap-3 rounded-xl border border-border bg-surface px-4 py-3 text-sm"
+        >
+          {item.phase === 'error' ? (
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" aria-hidden="true" />
+          ) : (
+            <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-muted-foreground" aria-hidden="true" />
+          )}
+          <div className="min-w-0 flex-1">
+            <p className="truncate font-medium text-foreground">{item.title}</p>
+            {item.phase === 'error' ? (
+              <p role="alert" className="text-[13px] text-danger">
+                Upload failed: {item.error}
+              </p>
+            ) : (
+              <p className="text-[13px] text-muted-foreground">
+                {item.phase === 'creating' ? 'Getting ready to upload…' : 'Waiting for the upload before it…'}
+              </p>
+            )}
+          </div>
+          {item.phase === 'error' && (
+            <Button
+              variant="ghost"
+              size="icon"
+              className="-my-1"
+              onClick={() => onDismiss(item.localId)}
+              aria-label={`Dismiss failed upload ${item.title}`}
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </Button>
+          )}
+        </li>
+      ))}
+    </ul>
+  )
 }
 
+/**
+ * One course: its lectures, and the place to add more. Everything about a
+ * single lecture (slides, study guide, flashcards, quiz, tutor) is on the
+ * lecture's own page, one click from its row here.
+ */
 export default function CoursePage() {
-  const { courseId, tab } = useParams<{ courseId: string; tab?: string }>()
+  const { courseId } = useParams<{ courseId: string }>()
   const navigate = useNavigate()
   const { course, isLoading, error, notFound, refetch } = useCourse(courseId)
+  const lectures = useCourseLectures(course?.course_id)
+  const uploads = useUploads()
+  const uploadRef = useRef<UploadPanelHandle>(null)
   const [editOpen, setEditOpen] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
+  const [deletingLecture, setDeletingLecture] = useState<Lecture | null>(null)
   useDocumentTitle(course?.name ?? 'Course')
 
   if (!courseId) return <Navigate to="/courses" replace />
-  if (!isTab(tab)) return <Navigate to={`/courses/${courseId}/overview`} replace />
 
   if (isLoading) {
     return (
       <PageContainer>
         <div aria-busy="true" aria-label="Loading course">
-          <Skeleton className="h-3.5 w-32" />
+          <Skeleton className="h-3.5 w-20" />
           <Skeleton className="mt-4 h-7 w-72 max-w-full" />
-          <Skeleton className="mt-3 h-4 w-96 max-w-full" />
-          <Skeleton className="mt-8 h-9 w-full" />
-          <SkeletonText lines={4} className="mt-8" />
+          <Skeleton className="mt-3 h-4 w-40" />
+          <Skeleton className="mt-8 h-48 w-full rounded-xl" />
         </div>
       </PageContainer>
     )
@@ -86,7 +121,7 @@ export default function CoursePage() {
           description="It may have been deleted, or the link is wrong."
           action={
             <Link to="/courses" className={buttonClasses('primary', 'md')}>
-              Go to My Courses
+              Go to Courses
             </Link>
           }
         />
@@ -94,91 +129,110 @@ export default function CoursePage() {
     )
   }
 
+  const list = lectures.data ?? []
+  // Uploads for this course that don't have a lecture row yet, or that failed.
+  const pending = uploads.items.filter(
+    (item) =>
+      item.courseId === course.course_id &&
+      (item.phase === 'waiting' || item.phase === 'creating' || item.phase === 'error'),
+  )
+  const hasLectures = list.length > 0
+  const empty = lectures.isSuccess && !hasLectures && pending.length === 0
+  const working = list.filter((lecture) => isActiveStatus(lecture.status)).length
+  const count = lectures.isSuccess ? list.length : course.lecture_count
+  const meta = [pluralize(count, 'lecture'), working > 0 && `${working} being processed`].filter(Boolean).join(' · ')
+
   return (
     <PageContainer>
-      <nav aria-label="Breadcrumb" className="flex items-center gap-1 text-[13px] text-muted-foreground">
-        <Link to="/courses" className="rounded hover:text-foreground hover:underline">
-          My Courses
-        </Link>
-        <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-        <span className="truncate text-foreground" aria-current="page">
-          {course.name}
-        </span>
-      </nav>
+      <Link
+        to="/courses"
+        className="inline-flex items-center gap-1 rounded text-[13px] text-muted-foreground hover:text-foreground hover:underline"
+      >
+        <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+        Courses
+      </Link>
 
-      <div className="mt-3 flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
+      <header className="mb-6 mt-2 flex flex-wrap items-start justify-between gap-x-6 gap-y-4 sm:mb-8">
         <div className="min-w-0">
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">{course.name}</h1>
-          {course.description && (
-            <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{course.description}</p>
+          {course.description && <p className="mt-1 max-w-2xl text-sm text-muted-foreground">{course.description}</p>}
+          <p className="mt-1 text-[13px] text-muted-foreground">{meta}</p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {/* An empty course has one job, shown large below: these appear once there is a lecture. */}
+          {hasLectures && (
+            <>
+              <Link to={courseTutorPath(course.course_id)} className={buttonClasses('secondary', 'md', 'px-3 sm:px-4')}>
+                <MessagesSquare className="h-4 w-4" aria-hidden="true" />
+                Ask the tutor
+              </Link>
+              <Button className="px-3 sm:px-4" onClick={() => uploadRef.current?.openPicker()}>
+                <UploadCloud className="h-4 w-4" aria-hidden="true" />
+                Upload lecture
+              </Button>
+            </>
           )}
-        </div>
-        <div className="flex shrink-0 gap-1.5">
-          <Button variant="secondary" size="sm" onClick={() => setEditOpen(true)}>
-            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-            Rename
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={() => setDeleteOpen(true)}
-            aria-label="Delete course"
-            title="Delete course"
+          <Menu
+            label="More actions for this course"
+            items={[
+              { label: 'Rename course', icon: Pencil, onSelect: () => setEditOpen(true) },
+              { label: 'Delete course', icon: Trash2, danger: true, onSelect: () => setDeleteOpen(true) },
+            ]}
           >
-            <Trash2 className="h-4 w-4" aria-hidden="true" />
-          </Button>
+            <MoreHorizontal className="h-[18px] w-[18px]" aria-hidden="true" />
+          </Menu>
         </div>
-      </div>
+      </header>
 
-      <nav
-        aria-label="Course sections"
-        className="-mx-4 mt-6 overflow-x-auto overflow-y-hidden px-4 scrollbar-thin sm:mx-0 sm:px-0"
-      >
-        <ul className="flex min-w-max gap-1 border-b border-border">
-          {TABS.map(({ slug, label }) => (
-            <li key={slug}>
-              <NavLink
-                to={`/courses/${course.course_id}/${slug}`}
-                className={({ isActive }) =>
-                  cn(
-                    '-mb-px inline-flex h-10 items-center border-b-2 px-3 text-sm font-medium transition-colors',
-                    isActive
-                      ? 'border-primary text-foreground'
-                      : 'border-transparent text-muted-foreground hover:border-border-strong hover:text-foreground',
-                  )
-                }
-              >
-                {label}
-              </NavLink>
-            </li>
-          ))}
-        </ul>
-      </nav>
+      <section aria-labelledby="lectures-heading">
+        <h2 id="lectures-heading" className="sr-only">
+          Lectures
+        </h2>
 
-      <div className="mt-6">
-        {tab === 'overview' && <OverviewTab course={course} />}
-        {tab === 'lectures' && <LecturesTab course={course} />}
-        {tab === 'study-guide' && (
-          <Suspense fallback={<SkeletonText lines={6} />}>
-            <StudyGuideTab course={course} />
-          </Suspense>
+        <PendingUploads items={pending} onDismiss={uploads.dismiss} />
+
+        {lectures.isError && (
+          <Callout
+            tone="danger"
+            title="We couldn’t load the lectures"
+            action={
+              <Button variant="secondary" size="sm" onClick={() => lectures.refetch()}>
+                Try again
+              </Button>
+            }
+          >
+            {errorMessage(lectures.error)}
+          </Callout>
         )}
-        {tab === 'tutor' && (
-          <Suspense fallback={<SkeletonText lines={6} />}>
-            <TutorTab key={course.course_id} course={course} />
-          </Suspense>
+
+        {lectures.isLoading && (
+          <Card className="divide-y divide-border" aria-busy="true" aria-label="Loading lectures">
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="flex items-center gap-4 px-4 py-4">
+                <Skeleton className="h-9 w-9 rounded-lg" />
+                <div className="flex-1 space-y-2">
+                  <Skeleton className="h-4 w-1/2" />
+                  <Skeleton className="h-3 w-1/3" />
+                </div>
+              </div>
+            ))}
+          </Card>
         )}
-        {tab === 'flashcards' && (
-          <Suspense fallback={<SkeletonText lines={6} />}>
-            <FlashcardsTab course={course} />
-          </Suspense>
+
+        {hasLectures && (
+          <Card className="mb-3">
+            <ul className="divide-y divide-border">
+              {list.map((lecture) => (
+                <LectureRow key={lecture.lecture_id} lecture={lecture} quickLinks onDelete={setDeletingLecture} />
+              ))}
+            </ul>
+          </Card>
         )}
-        {tab === 'quiz' && (
-          <Suspense fallback={<SkeletonText lines={6} />}>
-            <QuizTab course={course} />
-          </Suspense>
+
+        {lectures.isSuccess && (
+          <UploadPanel ref={uploadRef} courseId={course.course_id} size={empty ? 'large' : 'compact'} />
         )}
-      </div>
+      </section>
 
       <CourseFormDialog open={editOpen} onClose={() => setEditOpen(false)} course={course} />
       <DeleteCourseDialog
@@ -186,6 +240,7 @@ export default function CoursePage() {
         onClose={() => setDeleteOpen(false)}
         onDeleted={() => navigate('/courses', { replace: true })}
       />
+      <DeleteLectureDialog lecture={deletingLecture} onClose={() => setDeletingLecture(null)} />
     </PageContainer>
   )
 }

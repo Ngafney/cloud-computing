@@ -4,24 +4,26 @@
 
 /*
  * Design tokens. Colours are HSL triplets so Tailwind can add opacity.
- * One accent colour, everything else is neutral.
+ * One accent colour, Notre Dame navy (#0C2340), and everything else is a
+ * neutral with a slight navy cast. The gold of the logo is only in the logo.
  */
 :root {
   --bg: 0 0% 100%;
-  --bg-subtle: 240 9% 98%;
+  --bg-subtle: 216 14% 98%;
   --surface: 0 0% 100%;
-  --muted: 240 6% 95%;
-  --border: 240 6% 90%;
-  --border-strong: 240 5% 80%;
-  --fg: 240 10% 11%;
-  --fg-muted: 240 4% 40%;
-  --fg-subtle: 240 4% 54%;
+  --muted: 216 12% 95%;
+  --border: 216 12% 90%;
+  --border-strong: 216 10% 79%;
+  --fg: 216 20% 10%;
+  --fg-muted: 216 8% 38%;
+  --fg-subtle: 216 8% 46%;
 
-  --primary: 243 55% 52%;
+  /* #0C2340 */
+  --primary: 213.5 68.4% 14.9%;
   --primary-fg: 0 0% 100%;
-  --accent: 243 55% 48%;
-  --accent-soft: 243 80% 96%;
-  --ring: 243 70% 60%;
+  --accent: 213.5 68.4% 14.9%;
+  --accent-soft: 214 52% 95%;
+  --ring: 213.5 68.4% 14.9%;
 
   --success: 152 60% 27%;
   --success-soft: 145 55% 94%;
@@ -31,22 +33,28 @@
   --danger-soft: 0 85% 96%;
 }
 
+/*
+ * Dark mode. The navy itself would disappear on a dark page, so the accent is
+ * a lighter blue of the same hue: #4073BF behind white text and for bars and
+ * markers, #91B2E3 for links and other coloured text (7:1 or better on the
+ * dark surfaces). The navy stays as the soft tint behind selected things.
+ */
 .dark {
-  --bg: 240 6% 9%;
-  --bg-subtle: 240 7% 7%;
-  --surface: 240 5% 11.5%;
-  --muted: 240 5% 16%;
-  --border: 240 5% 19%;
-  --border-strong: 240 5% 30%;
-  --fg: 240 6% 93%;
-  --fg-muted: 240 5% 66%;
-  --fg-subtle: 240 4% 50%;
+  --bg: 216 12% 9%;
+  --bg-subtle: 216 14% 7%;
+  --surface: 216 11% 11.5%;
+  --muted: 216 10% 16%;
+  --border: 216 10% 19%;
+  --border-strong: 216 9% 30%;
+  --fg: 216 12% 93%;
+  --fg-muted: 216 8% 66%;
+  --fg-subtle: 216 6% 54%;
 
-  --primary: 243 58% 60%;
+  --primary: 216 50% 50%;
   --primary-fg: 0 0% 100%;
-  --accent: 243 90% 80%;
-  --accent-soft: 243 40% 20%;
-  --ring: 243 85% 72%;
+  --accent: 216 60% 73%;
+  --accent-soft: 213.5 60% 17%;
+  --ring: 216 75% 70%;
 
   --success: 148 55% 62%;
   --success-soft: 150 40% 14%;
@@ -110,6 +118,15 @@
   .scrollbar-thin {
     scrollbar-width: thin;
     scrollbar-color: hsl(var(--border-strong)) transparent;
+  }
+
+  /* Still scrolls (touch, trackpad, keyboard focus), without a bar drawn over the content. */
+  .scrollbar-none {
+    scrollbar-width: none;
+  }
+
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
   }
 }
 

@@ -14,7 +14,7 @@ type Rgb = [number, number, number]
 const INK: Rgb = [0.1, 0.1, 0.14]
 const GREY: Rgb = [0.45, 0.45, 0.5]
 const FAINT: Rgb = [0.8, 0.8, 0.83]
-const ACCENT: Rgb = [0.31, 0.27, 0.78]
+const ACCENT: Rgb = [0.05, 0.14, 0.25] // Notre Dame navy, like the app's accent
 
 const n = (value: number) => Number(value.toFixed(2)).toString()
 

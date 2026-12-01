@@ -12,4 +12,8 @@ An AI study platform that turns university lecture slides into explanations, stu
 
 ## Status
 
-Planning stage. No code yet. Setup and deployment instructions will be added once the project is built.
+**Live on AWS** (AWS Academy lab, us-east-1). Built: courses, PDF upload and processing, slide-by-slide viewer, study guide, flashcards, practice quizzes and an AI tutor.
+
+- **How it's built on AWS:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (diagram + plain-English explanation)
+- **Deploying / updating:** [docs/AWS-SETUP.md](docs/AWS-SETUP.md)
+- **API between website and backend:** [docs/API.md](docs/API.md)

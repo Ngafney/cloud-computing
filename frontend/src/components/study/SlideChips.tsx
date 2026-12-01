@@ -1,6 +1,7 @@
 import { Presentation } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { cn } from '@/lib/cn'
+import { lecturePath } from '@/lib/routes'
 
 type SlideChipsProps = {
   lectureId: string
@@ -20,7 +21,7 @@ export function SlideChips({ lectureId, slideNumbers, label = 'From', className 
         {slideNumbers.map((number) => (
           <li key={number}>
             <Link
-              to={`/lectures/${encodeURIComponent(lectureId)}?slide=${number}`}
+              to={lecturePath(lectureId, 'slides', { slide: number })}
               // The card behind a chip may be clickable too: only follow the link.
               onClick={(event) => event.stopPropagation()}
               className="inline-flex items-center gap-1 rounded-full border border-border bg-surface px-2 py-0.5 text-xs font-medium text-foreground transition-colors hover:border-border-strong hover:bg-muted"

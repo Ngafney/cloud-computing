@@ -1,0 +1,338 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 944" width="1400" height="944" role="img" aria-labelledby="arch-title arch-desc"
+     font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#1f2937">
+  <title id="arch-title">StudyPartner AI: AWS architecture as defined in template.yaml</title>
+  <desc id="arch-desc">A student's browser talks to two public Lambda Function URLs: a website function that serves the React app, and an API function that checks the sign-in token and keeps all records as JSON files in one private S3 bucket. PDFs are uploaded straight to S3 with a presigned POST. The S3 upload event starts a processing function that invokes itself asynchronously (start, batches, finalize) and calls Amazon Bedrock: Nova Lite for explanations, study guide, flashcards and quizzes, Titan Text Embeddings V2 for the tutor's search index. The API function also calls Bedrock for tutor answers and can start flashcard, quiz and index jobs on the processing function. Each function has its own IAM role and CloudWatch log group. Everything is deployed by the owner from AWS CloudShell with AWS SAM and CloudFormation.</desc>
+
+  <defs>
+    <marker id="ah-dark" viewBox="0 0 9 9" markerWidth="9" markerHeight="9" refX="1" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L9,4.5 L0,9 z" fill="#1f2937"/></marker>
+    <marker id="ah-dark-start" viewBox="0 0 9 9" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M9,0 L0,4.5 L9,9 z" fill="#1f2937"/></marker>
+    <marker id="ah-async" viewBox="0 0 9 9" markerWidth="9" markerHeight="9" refX="1" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L9,4.5 L0,9 z" fill="#c2570c"/></marker>
+    <marker id="ah-async-small" viewBox="0 0 6 6" markerWidth="6" markerHeight="6" refX="1" refY="3" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L6,3 L0,6 z" fill="#c2570c"/></marker>
+    <marker id="ah-gray" viewBox="0 0 9 9" markerWidth="9" markerHeight="9" refX="1" refY="4.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L9,4.5 L0,9 z" fill="#64748b"/></marker>
+    <marker id="ah-log" viewBox="0 0 7 7" markerWidth="7" markerHeight="7" refX="1" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0,0 L7,3.5 L0,7 z" fill="#94a3b8"/></marker>
+  </defs>
+
+  <!-- background (explicit, so the picture also reads on a dark page) -->
+  <rect x="0" y="0" width="1400" height="944" fill="#ffffff"/>
+
+  <!-- ============================== title ============================== -->
+  <text x="16" y="30" font-size="20" font-weight="700" fill="#0f172a">StudyPartner AI — AWS architecture (what template.yaml deploys)</text>
+  <text x="16" y="50" font-size="11.5" fill="#475569">Serverless and pay-per-use, all in us-east-1: three Lambda functions, one private S3 bucket, Amazon Bedrock and CloudWatch Logs. Nothing has a fixed monthly cost.</text>
+  <text x="16" y="66" font-size="11.5" fill="#475569">The AWS Academy lab blocks API Gateway, DynamoDB, SQS, Cognito and CloudFront, so the design substitutes Lambda Function URLs, JSON files in S3, asynchronous self-invocation, its own login and a Lambda-served website.</text>
+
+  <!-- ======================= AWS account boundary ======================= -->
+  <rect x="262" y="78" width="1124" height="668" rx="14" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="278" y="99" font-size="12" font-weight="700" fill="#475569">AWS account (AWS Academy lab)  ·  Region us-east-1</text>
+  <g transform="translate(838,88)">
+    <rect x="0" y="0" width="28" height="15" rx="3" fill="#b42318"/>
+    <text x="14" y="11" text-anchor="middle" font-size="9" font-weight="700" fill="#ffffff">IAM</text>
+    <text x="34" y="11.5" font-size="10.5" fill="#64748b">= that function's own least-privilege execution role (3 roles, created by the stack)</text>
+  </g>
+
+  <!-- ============================ the browser ============================ -->
+  <g transform="translate(16,140)">
+    <rect x="0" y="0" width="200" height="250" rx="10" fill="#f1f5f9" stroke="#64748b" stroke-width="1.4"/>
+    <text x="14" y="24" font-size="14" font-weight="700">Student's browser</text>
+    <text x="14" y="41" fill="#475569">React single-page app</text>
+    <line x1="14" y1="52" x2="186" y2="52" stroke="#cbd5e1" stroke-width="1"/>
+    <g fill="#64748b">
+      <circle cx="17" cy="68" r="2"/><circle cx="17" cy="104" r="2"/><circle cx="17" cy="140" r="2"/><circle cx="17" cy="176" r="2"/><circle cx="17" cy="212" r="2"/>
+    </g>
+    <text x="26" y="72">keeps the sign-in token</text>
+    <text x="26" y="86">(JWT, valid 12 hours)</text>
+    <text x="26" y="108">reads /config.json to</text>
+    <text x="26" y="122">find the API address</text>
+    <text x="26" y="144">polls lecture status</text>
+    <text x="26" y="158">every 3 s while processing</text>
+    <text x="26" y="180">shows the PDF (PDF.js)</text>
+    <text x="26" y="216">tutor chat history stays</text>
+    <text x="26" y="230">here, not stored on AWS</text>
+  </g>
+
+  <!-- ====================== CloudWatch Logs (top band) ====================== -->
+  <g transform="translate(600,112)">
+    <rect x="0" y="0" width="760" height="56" rx="10" fill="#fdf2f8" stroke="#d48fb3" stroke-width="1.4"/>
+    <text x="14" y="22"><tspan font-size="13" font-weight="700">Amazon CloudWatch Logs</tspan><tspan fill="#475569">  — one log group per function (/aws/lambda/studypartner-web, -api, -process), kept 14 days</tspan></text>
+    <text x="14" y="41" fill="#475569">JSON log lines with ids, counts, timings, tokens and cost — never slide text, questions, answers, e-mail addresses or passwords</text>
+  </g>
+
+  <!-- ========================== website function ========================== -->
+  <g transform="translate(300,112)">
+    <rect x="0" y="0" width="260" height="130" rx="10" fill="#fff7ed" stroke="#ea9a3e" stroke-width="1.4"/>
+    <text x="10" y="21" font-size="14" font-weight="700">Website function</text>
+    <text x="250" y="20" text-anchor="end" font-size="9.5" font-weight="700" fill="#b45309" letter-spacing="0.5">AWS LAMBDA</text>
+    <text x="10" y="37" font-size="10.5" fill="#475569"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">studypartner-web</tspan> · 256 MB · max 10 s</text>
+    <rect x="10" y="46" width="178" height="22" rx="11" fill="#ffffff" stroke="#1f2937" stroke-width="1"/>
+    <circle cx="23" cy="57" r="4" fill="#1f2937"/>
+    <text x="33" y="61" font-size="10.5" font-weight="600">Function URL · public HTTPS</text>
+    <text x="10" y="88">serves the built React app (web/dist)</text>
+    <text x="10" y="102">+ /config.json · replaces CloudFront</text>
+    <rect x="10" y="109" width="28" height="15" rx="3" fill="#b42318"/>
+    <text x="24" y="120" text-anchor="middle" font-size="9" font-weight="700" fill="#ffffff">IAM</text>
+    <text x="44" y="120.5" font-size="10.5" fill="#7a271a">WebRole: own logs only</text>
+  </g>
+
+  <!-- ============================ API function ============================ -->
+  <g transform="translate(300,290)">
+    <rect x="0" y="0" width="320" height="180" rx="10" fill="#fff7ed" stroke="#ea9a3e" stroke-width="1.4"/>
+    <text x="10" y="21" font-size="14" font-weight="700">API function</text>
+    <text x="310" y="20" text-anchor="end" font-size="9.5" font-weight="700" fill="#b45309" letter-spacing="0.5">AWS LAMBDA</text>
+    <text x="10" y="37" font-size="10.5" fill="#475569"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">studypartner-api</tspan> · 1024 MB · max 30 s</text>
+    <rect x="10" y="46" width="178" height="22" rx="11" fill="#ffffff" stroke="#1f2937" stroke-width="1"/>
+    <circle cx="23" cy="57" r="4" fill="#1f2937"/>
+    <text x="33" y="61" font-size="10.5" font-weight="600">Function URL · public HTTPS</text>
+    <text x="196" y="61" font-size="10" fill="#64748b">replaces API Gateway</text>
+    <text x="10" y="88">checks the Bearer token on every route —</text>
+    <text x="10" y="102">own e-mail + password login (replaces Cognito)</text>
+    <text x="10" y="116">courses · lectures · presigned URLs · metrics ·</text>
+    <text x="10" y="130">quiz grading · the AI tutor (POST /chat)</text>
+    <rect x="10" y="141" width="28" height="15" rx="3" fill="#b42318"/>
+    <text x="24" y="152" text-anchor="middle" font-size="9" font-weight="700" fill="#ffffff">IAM</text>
+    <text x="44" y="152.5" font-size="10.5" fill="#7a271a">ApiRole: data bucket · Bedrock (Nova, Titan) ·</text>
+    <text x="44" y="167" font-size="10.5" fill="#7a271a">invoke the processing function · own logs</text>
+  </g>
+
+  <!-- ============================== Bedrock ============================== -->
+  <g transform="translate(745,240)">
+    <rect x="0" y="0" width="220" height="230" rx="10" fill="#ecfdf9" stroke="#4fb3a5" stroke-width="1.4"/>
+    <text x="12" y="20" font-size="14" font-weight="700">Amazon Bedrock</text>
+    <text x="12" y="36" font-size="10.5" fill="#475569">AWS-managed models, pay per token</text>
+    <!-- Nova Lite -->
+    <rect x="12" y="46" width="196" height="92" rx="7" fill="#ffffff" stroke="#4fb3a5" stroke-width="1"/>
+    <text x="22" y="63" font-size="12.5" font-weight="700">Amazon Nova Lite</text>
+    <text x="22" y="78" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace">us.amazon.nova-lite-v1:0</text>
+    <text x="22" y="92" font-size="10.5" fill="#64748b">cross-Region inference profile</text>
+    <text x="22" y="108" font-size="10.5">explanations · study guide ·</text>
+    <text x="22" y="122" font-size="10.5">flashcards · quizzes · tutor</text>
+    <!-- Titan embeddings -->
+    <rect x="12" y="148" width="196" height="72" rx="7" fill="#ffffff" stroke="#4fb3a5" stroke-width="1"/>
+    <text x="22" y="165" font-size="12.5" font-weight="700">Titan Text Embeddings V2</text>
+    <text x="22" y="180" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace">amazon.titan-embed-text-v2:0</text>
+    <text x="22" y="196" font-size="10.5">512-number vectors that let</text>
+    <text x="22" y="210" font-size="10.5">the tutor find relevant slides</text>
+  </g>
+
+  <!-- ========================= processing function ========================= -->
+  <g transform="translate(1090,290)">
+    <rect x="0" y="0" width="270" height="180" rx="10" fill="#fff7ed" stroke="#ea9a3e" stroke-width="1.4"/>
+    <text x="10" y="21" font-size="14" font-weight="700">Processing function</text>
+    <text x="260" y="20" text-anchor="end" font-size="9.5" font-weight="700" fill="#b45309" letter-spacing="0.5">AWS LAMBDA</text>
+    <text x="10" y="37" font-size="10.5" fill="#475569"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">studypartner-process</tspan> · 2048 MB · max 300 s</text>
+    <text x="10" y="52" font-size="10.5" fill="#64748b">no public URL · only invoked asynchronously</text>
+    <!-- the chain of steps -->
+    <g font-size="10.5" font-weight="600">
+      <rect x="10" y="61" width="44" height="20" rx="10" fill="#ffffff" stroke="#c2570c" stroke-width="1"/>
+      <text x="32" y="75" text-anchor="middle">start</text>
+      <line x1="56" y1="71" x2="62" y2="71" stroke="#c2570c" stroke-width="1.2" marker-end="url(#ah-async-small)"/>
+      <rect x="69" y="61" width="70" height="20" rx="10" fill="#ffffff" stroke="#c2570c" stroke-width="1"/>
+      <text x="104" y="75" text-anchor="middle">batch × N</text>
+      <line x1="141" y1="71" x2="147" y2="71" stroke="#c2570c" stroke-width="1.2" marker-end="url(#ah-async-small)"/>
+      <rect x="154" y="61" width="58" height="20" rx="10" fill="#ffffff" stroke="#c2570c" stroke-width="1"/>
+      <text x="183" y="75" text-anchor="middle">finalize</text>
+    </g>
+    <text x="10" y="98" font-size="10.5">start: check PDF, sort slides by kind</text>
+    <text x="10" y="112" font-size="10.5">batch: explain about 5 slides per run</text>
+    <text x="10" y="126" font-size="10.5">finalize: guide → search index → flashcards</text>
+    <rect x="10" y="137" width="28" height="15" rx="3" fill="#b42318"/>
+    <text x="24" y="148" text-anchor="middle" font-size="9" font-weight="700" fill="#ffffff">IAM</text>
+    <text x="44" y="148.5" font-size="10.5" fill="#7a271a">ProcessRole: data bucket · Bedrock ·</text>
+    <text x="44" y="163" font-size="10.5" fill="#7a271a">invoke itself · own logs</text>
+  </g>
+
+  <!-- ============================= S3 bucket ============================= -->
+  <g transform="translate(300,560)">
+    <rect x="0" y="0" width="1060" height="172" rx="10" fill="#f0f9f1" stroke="#6aa772" stroke-width="1.4"/>
+    <text x="12" y="22" font-size="14" font-weight="700">Amazon S3 — one private data bucket</text>
+    <text x="278" y="22" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#166534">studypartner-data-&lt;account-id&gt;</text>
+    <text x="1048" y="22" text-anchor="end" font-size="10.5" fill="#475569">Block Public Access · encrypted at rest (SSE-S3) · conditional writes stand in for DynamoDB</text>
+
+    <!-- panel A: one lecture -->
+    <rect x="12" y="34" width="560" height="126" rx="7" fill="#ffffff" stroke="#b7d8bb" stroke-width="1"/>
+    <text x="24" y="52" font-size="11"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-weight="700" fill="#166534">users/&lt;user-id&gt;/lectures/&lt;lecture-id&gt;/</tspan><tspan fill="#475569">   one folder per lecture</tspan></text>
+    <g font-size="10.5" fill="#475569">
+      <text x="24" y="72"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">original.pdf</tspan>  the upload (starts processing)</text>
+      <text x="24" y="88"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">lecture.json</tspan>  status, progress, metrics</text>
+      <text x="24" y="104"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">analysis.json</tspan>  slide kinds (title, build …)</text>
+      <text x="24" y="120"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">slides/001.json …</tspan>  one explanation per slide</text>
+      <text x="24" y="148" fill="#64748b">Deleting a lecture deletes this whole folder.</text>
+      <text x="300" y="72"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">study_guide.md</tspan>  the study guide</text>
+      <text x="300" y="88"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">flashcards.json</tspan>  cards (+ progress file)</text>
+      <text x="300" y="104"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">quizzes/&lt;quiz-id&gt;.json</tspan>  questions, attempts</text>
+      <text x="300" y="120"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">embeddings.json</tspan>  tutor search index</text>
+    </g>
+
+    <!-- panel B: per-user records -->
+    <rect x="582" y="34" width="196" height="126" rx="7" fill="#ffffff" stroke="#b7d8bb" stroke-width="1"/>
+    <text x="594" y="52" font-size="11" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-weight="700" fill="#166534">users/&lt;user-id&gt;/</text>
+    <g font-size="10.5" fill="#475569">
+      <text x="594" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">courses/&lt;course-id&gt;.json</text>
+      <text x="594" y="86">a course (name, description)</text>
+      <text x="594" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">tutor/usage/&lt;day&gt;.json</text>
+      <text x="594" y="122">tutor questions asked that day</text>
+      <text x="594" y="136">(counts only, no conversations)</text>
+    </g>
+
+    <!-- panel C: db/ -->
+    <rect x="788" y="34" width="260" height="126" rx="7" fill="#ffffff" stroke="#b7d8bb" stroke-width="1"/>
+    <text x="800" y="52" font-size="11"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-weight="700" fill="#166534">db/</tspan><tspan fill="#475569">   sign-in and limits</tspan></text>
+    <g font-size="10.5" fill="#475569">
+      <text x="800" y="72"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">users/&lt;email&gt;.json</tspan>  password hash</text>
+      <text x="800" y="88"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">config/auth_secret.json</tspan>  token key</text>
+      <text x="800" y="104"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">loginfail/&lt;email&gt;.json</tspan>  lockout</text>
+      <text x="800" y="120"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">spend/&lt;day&gt;.json</tspan>  daily AI budget</text>
+      <text x="800" y="136"><tspan font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" fill="#1f2937">usage/quizzes/&lt;day&gt;/…</tspan>  quiz limit</text>
+    </g>
+  </g>
+
+  <!-- ============================== arrows ============================== -->
+  <g fill="none" stroke-linejoin="round" stroke-linecap="butt">
+    <!-- 1: browser -> website function -->
+    <path d="M216,169 H292" stroke="#1f2937" stroke-width="1.6" marker-end="url(#ah-dark)"/>
+    <!-- 2: browser -> API function -->
+    <path d="M216,347 H292" stroke="#1f2937" stroke-width="1.6" marker-end="url(#ah-dark)"/>
+    <!-- 2: API function <-> S3 -->
+    <path d="M400,478 V552" stroke="#1f2937" stroke-width="1.6" marker-start="url(#ah-dark-start)" marker-end="url(#ah-dark)"/>
+    <!-- 3: browser <-> S3 with presigned URLs -->
+    <path d="M116,398 V646 H292" stroke="#1f2937" stroke-width="1.6" marker-start="url(#ah-dark-start)" marker-end="url(#ah-dark)"/>
+    <!-- 4: S3 upload event -> processing function (asynchronous) -->
+    <path d="M1190,560 V478" stroke="#c2570c" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#ah-async)"/>
+    <!-- 4: the processing function invokes itself (asynchronous) -->
+    <path d="M1130,290 V252 H1210 V282" stroke="#c2570c" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#ah-async)"/>
+    <!-- processing function <-> S3 -->
+    <path d="M1310,478 V552" stroke="#1f2937" stroke-width="1.6" marker-start="url(#ah-dark-start)" marker-end="url(#ah-dark)"/>
+    <!-- 5: processing function -> Bedrock -->
+    <path d="M1090,332 H961" stroke="#1f2937" stroke-width="1.6" marker-end="url(#ah-dark)"/>
+    <path d="M1090,424 H961" stroke="#1f2937" stroke-width="1.6" marker-end="url(#ah-dark)"/>
+    <!-- 6: API function -> Bedrock -->
+    <path d="M620,332 H749" stroke="#1f2937" stroke-width="1.6" marker-end="url(#ah-dark)"/>
+    <path d="M620,424 H749" stroke="#1f2937" stroke-width="1.6" marker-end="url(#ah-dark)"/>
+    <!-- 7: API function -> processing function (asynchronous) -->
+    <path d="M560,470 V508 H1110 V478" stroke="#c2570c" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#ah-async)"/>
+    <!-- logs -->
+    <path d="M560,140 H594" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="2 3" marker-end="url(#ah-log)"/>
+    <path d="M608,290 V174" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="2 3" marker-end="url(#ah-log)"/>
+    <path d="M1340,290 V174" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="2 3" marker-end="url(#ah-log)"/>
+  </g>
+
+  <!-- ========================== arrow labels ========================== -->
+  <g font-size="10.5" fill="#334155">
+    <!-- presigned URLs -->
+    <text x="132" y="436">upload: presigned</text>
+    <text x="132" y="450">POST, browser → S3</text>
+    <text x="132" y="464">directly (5 min link)</text>
+    <text x="132" y="490">view PDF: presigned</text>
+    <text x="132" y="504">GET (5 min link)</text>
+    <!-- API <-> S3 -->
+    <text x="416" y="527">JSON records + files</text>
+    <text x="416" y="541">(get · put · list · delete)</text>
+    <!-- API -> processing -->
+    <text x="684" y="500">start a flashcards / quiz / search-index job (asynchronous invoke)</text>
+    <!-- S3 event -->
+    <text x="1175" y="524" text-anchor="end">S3 upload event</text>
+    <text x="1175" y="538" text-anchor="end">(…/original.pdf created)</text>
+    <!-- processing <-> S3 -->
+    <text x="1254" y="517" text-anchor="middle">read PDF,</text>
+    <text x="1254" y="531" text-anchor="middle">write results</text>
+    <!-- self-invocation -->
+    <text x="1094" y="220">each step async-invokes the next</text>
+    <text x="1094" y="234">(Lambda's event queue replaces SQS)</text>
+    <!-- Bedrock calls -->
+    <text x="700" y="324" text-anchor="middle">tutor answer</text>
+    <text x="700" y="416" text-anchor="middle">embed question</text>
+    <text x="1011" y="324" text-anchor="middle">slides · guide</text>
+    <text x="1011" y="347" text-anchor="middle">cards · quizzes</text>
+    <text x="1011" y="416" text-anchor="middle">embed slides</text>
+    <!-- logs -->
+    <g font-size="10" fill="#94a3b8">
+      <text x="577" y="133" text-anchor="middle">logs</text>
+      <text x="615" y="236">logs</text>
+      <text x="1347" y="236">logs</text>
+    </g>
+  </g>
+
+  <!-- ========================== number badges ========================== -->
+  <g font-size="11.5" font-weight="700" fill="#ffffff" text-anchor="middle">
+    <g transform="translate(240,169)"><circle r="9.5" fill="#1e3a5f"/><text y="4">1</text></g>
+    <g transform="translate(240,347)"><circle r="9.5" fill="#1e3a5f"/><text y="4">2</text></g>
+    <g transform="translate(400,515)"><circle r="9.5" fill="#1e3a5f"/><text y="4">2</text></g>
+    <g transform="translate(116,440)"><circle r="9.5" fill="#1e3a5f"/><text y="4">3</text></g>
+    <g transform="translate(1190,519)"><circle r="9.5" fill="#1e3a5f"/><text y="4">4</text></g>
+    <g transform="translate(1170,252)"><circle r="9.5" fill="#1e3a5f"/><text y="4">4</text></g>
+    <g transform="translate(1069,332)"><circle r="9.5" fill="#1e3a5f"/><text y="4">5</text></g>
+    <g transform="translate(1069,424)"><circle r="9.5" fill="#1e3a5f"/><text y="4">5</text></g>
+    <g transform="translate(641,332)"><circle r="9.5" fill="#1e3a5f"/><text y="4">6</text></g>
+    <g transform="translate(641,424)"><circle r="9.5" fill="#1e3a5f"/><text y="4">6</text></g>
+    <g transform="translate(668,508)"><circle r="9.5" fill="#1e3a5f"/><text y="4">7</text></g>
+  </g>
+
+  <!-- ============================ deploy lane ============================ -->
+  <g>
+    <rect x="14" y="758" width="1372" height="84" rx="10" fill="#fafafa" stroke="#cbd5e1" stroke-width="1.2" stroke-dasharray="5 4"/>
+    <text x="28" y="777" font-size="10.5" font-weight="700" fill="#64748b" letter-spacing="0.6">DEPLOY PATH — OWNER ONLY</text>
+    <text x="844" y="777" text-anchor="end" font-size="10.5" fill="#64748b">creates / updates every resource above except the Bedrock models</text>
+    <text x="1242" y="777" font-size="10.5" fill="#64748b">writes the user record</text>
+
+    <g fill="#ffffff" stroke="#94a3b8" stroke-width="1">
+      <rect x="28" y="786" width="130" height="46" rx="8"/>
+      <rect x="196" y="786" width="380" height="46" rx="8"/>
+      <rect x="614" y="786" width="440" height="46" rx="8"/>
+      <rect x="1092" y="786" width="280" height="46" rx="8"/>
+    </g>
+    <g fill="#475569">
+      <text x="40" y="805" font-size="12" font-weight="700" fill="#334155">Project owner</text>
+      <text x="40" y="821" font-size="10.5">repo + lab account</text>
+
+      <text x="208" y="805"><tspan font-size="12" font-weight="700" fill="#334155">AWS CloudShell</tspan><tspan font-size="10.5">   browser terminal, already signed in to the lab</tspan></text>
+      <text x="208" y="821" font-size="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace">git pull → build_web.sh → sam build → sam deploy</text>
+
+      <text x="626" y="805" font-size="12" font-weight="700" fill="#334155">AWS SAM → AWS CloudFormation</text>
+      <text x="626" y="821" font-size="10.5">template.yaml → stack “studypartner” · code packages go to SAM's own small S3 bucket</text>
+
+      <text x="1104" y="805" font-size="11.5" font-weight="700" fill="#334155" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace">scripts/create_user.py</text>
+      <text x="1104" y="821" font-size="10.5">adds a login (there is no sign-up page)</text>
+    </g>
+    <g fill="none" stroke="#64748b" stroke-width="1.4">
+      <path d="M158,809 H188" marker-end="url(#ah-gray)"/>
+      <path d="M576,809 H606" marker-end="url(#ah-gray)"/>
+      <path d="M854,786 V754" stroke-dasharray="5 4" marker-end="url(#ah-gray)"/>
+      <path d="M1232,786 V740" stroke-dasharray="5 4" marker-end="url(#ah-gray)"/>
+    </g>
+  </g>
+
+  <!-- ============================== legend ============================== -->
+  <g>
+    <rect x="14" y="850" width="1372" height="86" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.2"/>
+    <g font-size="10.5" font-weight="700" fill="#ffffff" text-anchor="middle">
+      <g transform="translate(34,866)"><circle r="8" fill="#1e3a5f"/><text y="3.7">1</text></g>
+      <g transform="translate(34,884)"><circle r="8" fill="#1e3a5f"/><text y="3.7">2</text></g>
+      <g transform="translate(34,902)"><circle r="8" fill="#1e3a5f"/><text y="3.7">3</text></g>
+      <g transform="translate(34,920)"><circle r="8" fill="#1e3a5f"/><text y="3.7">4</text></g>
+      <g transform="translate(652,866)"><circle r="8" fill="#1e3a5f"/><text y="3.7">5</text></g>
+      <g transform="translate(652,884)"><circle r="8" fill="#1e3a5f"/><text y="3.7">6</text></g>
+      <g transform="translate(652,902)"><circle r="8" fill="#1e3a5f"/><text y="3.7">7</text></g>
+    </g>
+    <g font-size="11" fill="#334155">
+      <text x="48" y="870"><tspan font-weight="700">Open the site.</tspan> The browser loads the React app and /config.json from the website function.</text>
+      <text x="48" y="888"><tspan font-weight="700">Sign in, use the API.</tspan> Bearer token on every call; all records are JSON files in S3.</text>
+      <text x="48" y="906"><tspan font-weight="700">Upload.</tspan> The API returns a presigned POST; the PDF goes from the browser straight to S3.</text>
+      <text x="48" y="924"><tspan font-weight="700">Process.</tspan> The S3 upload event starts it; the function re-invokes itself: start → batches → finalize.</text>
+      <text x="666" y="870"><tspan font-weight="700">Bedrock.</tspan> Nova Lite explains slides and writes the study guide, flashcards and quizzes; Titan embeds the slides.</text>
+      <text x="666" y="888"><tspan font-weight="700">Tutor.</tspan> The API embeds the question, ranks slides from embeddings.json, asks Nova Lite and checks the citations.</text>
+      <text x="666" y="906"><tspan font-weight="700">On request.</tspan> The API asynchronously invokes the processing function for flashcards, a quiz or a missing search index.</text>
+    </g>
+    <!-- line styles -->
+    <g fill="none">
+      <path d="M644,920 H672" stroke="#1f2937" stroke-width="1.6" marker-end="url(#ah-dark)"/>
+      <path d="M798,920 H826" stroke="#c2570c" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#ah-async)"/>
+      <path d="M1010,920 H1040" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="2 3" marker-end="url(#ah-log)"/>
+      <path d="M1096,920 H1124" stroke="#64748b" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#ah-gray)"/>
+    </g>
+    <g font-size="10.5" fill="#64748b">
+      <text x="688" y="924">synchronous call</text>
+      <text x="842" y="924">asynchronous event / invoke</text>
+      <text x="1054" y="924">logs</text>
+      <text x="1140" y="924">deploy time only</text>
+    </g>
+  </g>
+</svg>

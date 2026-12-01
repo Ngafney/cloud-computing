@@ -108,12 +108,6 @@ export function FlashcardDeck({ lecture, data }: FlashcardDeckProps) {
 
   return (
     <section aria-label={`Flashcards for ${lecture.title}`}>
-      <p className="mb-5 border-b border-border pb-3 text-[13px] text-muted-foreground">
-        {cards.length} flashcards for <span className="font-medium text-foreground">{lecture.title}</span>
-        {data.generated_at ? ` · Generated ${formatDateTime(data.generated_at)}` : ''}
-        {data.model_id ? ` · ${data.model_id}` : ''}. AI-written: check anything important against your slides.
-      </p>
-
       <div className="mx-auto max-w-3xl">
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
           <p className="text-sm font-semibold tabular-nums text-foreground">
@@ -254,6 +248,12 @@ export function FlashcardDeck({ lecture, data }: FlashcardDeckProps) {
             </p>
           </>
         )}
+
+        <p className="mt-8 border-t border-border pt-4 text-center text-xs text-subtle-foreground">
+          {cards.length} flashcards
+          {data.generated_at ? ` · Generated ${formatDateTime(data.generated_at)}` : ''}
+          {data.model_id ? ` · ${data.model_id}` : ''}. Written by AI: check anything important against your slides.
+        </p>
       </div>
     </section>
   )
