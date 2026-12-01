@@ -36,7 +36,7 @@ def test_tutor_parameters_match_the_code_defaults():
 def test_the_api_function_may_call_the_models_and_start_an_index_build():
     assert _resources("ApiRole", "InvokeNovaModels") == ("bedrock:InvokeModel", NOVA)
     assert _resources("ApiRole", "InvokeEmbeddingModel") == ("bedrock:InvokeModel", [TITAN])
-    assert _resources("ApiRole", "StartTutorIndexBuild") == ("lambda:InvokeFunction", [PROCESS_FUNCTION])
+    assert _resources("ApiRole", "StartProcessingJobs") == ("lambda:InvokeFunction", [PROCESS_FUNCTION])
     # The processing function builds the index, so it needs the embedding model too.
     assert _resources("ProcessRole", "InvokeEmbeddingModel") == ("bedrock:InvokeModel", [TITAN])
     assert _resources("ProcessRole", "InvokeNovaModels") == ("bedrock:InvokeModel", NOVA)

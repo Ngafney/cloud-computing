@@ -9,13 +9,15 @@ import { Button, buttonClasses } from '@/components/ui/button'
 import { Callout, EmptyState, PageContainer, Skeleton, SkeletonText } from '@/components/ui/primitives'
 import { cn } from '@/lib/cn'
 import { useDocumentTitle } from '@/lib/hooks'
-import { ComingSoonTab, type ComingSoonFeature } from './course/ComingSoonTab'
 import { LecturesTab } from './course/LecturesTab'
 import { OverviewTab } from './course/OverviewTab'
 
 // Loaded on demand: it brings the Markdown and maths renderer with it.
 const StudyGuideTab = lazy(() => import('./course/StudyGuideTab'))
 const TutorTab = lazy(() => import('./course/TutorTab'))
+// Loaded on demand for the same reason.
+const FlashcardsTab = lazy(() => import('./course/FlashcardsTab'))
+const QuizTab = lazy(() => import('./course/QuizTab'))
 
 const TABS = [
   { slug: 'overview', label: 'Overview' },
@@ -166,8 +168,15 @@ export default function CoursePage() {
             <TutorTab key={course.course_id} course={course} />
           </Suspense>
         )}
-        {(tab === 'flashcards' || tab === 'quiz') && (
-          <ComingSoonTab feature={tab satisfies ComingSoonFeature} courseId={course.course_id} />
+        {tab === 'flashcards' && (
+          <Suspense fallback={<SkeletonText lines={6} />}>
+            <FlashcardsTab course={course} />
+          </Suspense>
+        )}
+        {tab === 'quiz' && (
+          <Suspense fallback={<SkeletonText lines={6} />}>
+            <QuizTab course={course} />
+          </Suspense>
         )}
       </div>
 

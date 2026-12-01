@@ -30,8 +30,8 @@ Code for all P0 items is written and tested offline (299 backend + 64 frontend t
 ## P1: if time allows
 | Task | Status | Notes |
 |---|---|---|
-| Interactive flashcards | todo | |
-| Practice quizzes | todo | |
+| Interactive flashcards | built, not deployed | Made after the study guide; older lectures: "Generate flashcards" button. Needs a redeploy (template.yaml changed) |
+| Practice quizzes | built, not deployed | Max 10 new quizzes per user per day; numeric answers are re-computed, written answers are self-graded |
 | Lecture-specific AI tutor | built, not deployed | `POST /chat`, 30 questions/day, citations checked (docs/API.md) |
 | Course-wide AI tutor | built, not deployed | searches every completed lecture of the course |
 | Semantic retrieval | built, not deployed | Titan Embeddings V2 (works in the lab) + cosine in Python, keyword fallback. The similarity threshold still needs tuning on real lectures |

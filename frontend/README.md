@@ -21,6 +21,7 @@ Then open the address it prints (usually http://localhost:5173).
 
 - Any email and password signs you in.
 - You get a sample course with a finished five-slide lecture (with maths, a worked example and a study guide) and one failed upload, so you can see every screen. Slide 4 is a "build" of slide 3 (only what is new is explained) and slide 5 is a section divider (a one-line card, no explanation).
+- The sample lecture also has hand-written **flashcards** and a **practice quiz** (with a calculation question). "Generating" a new quiz or deck takes a few pretend seconds and picks from that sample content.
 - You can upload your own PDF. It is shown in the viewer and "processed" with a pretend progress bar. **No AI is called**, so the explanations for your own PDF are placeholder text.
 - Tip: a file with `fail` in its name (for example `fail-test.pdf`) pretends to fail, so you can see the error state.
 - Nothing is saved, and nothing is sent to AWS. Reloading the page resets everything.

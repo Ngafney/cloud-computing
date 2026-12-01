@@ -33,6 +33,7 @@ import {
 } from './sampleData'
 import { buildSampleLecturePdf } from './samplePdf'
 import { mockTutorChat, mockTutorMetrics } from './tutor'
+import { handleStudyRoute, resetStudyMock } from './studyTools'
 
 const MOCK_STORAGE_URL = 'https://mock-storage.studypartner.invalid/upload'
 const MAX_LECTURES_PER_USER = 20
@@ -155,6 +156,7 @@ function seed(): Database {
 export function resetMockServer(): void {
   for (const record of db.lectures.values()) releasePdf(record)
   db = seed()
+  resetStudyMock()
 }
 
 /* ---------- Simulated processing ---------- */
@@ -697,6 +699,19 @@ function route(method: string, path: string, init: RequestInit): Response {
       mockSettings.now(),
     )
     return json(reply.body, reply.status)
+  }
+  /* Flashcards and practice quizzes: see studyTools.ts */
+  if (a === 'lectures' && b && (c === 'flashcards' || c === 'quizzes')) {
+    const { lecture, slides } = snapshot(getRecord(b))
+    const reply = handleStudyRoute({
+      method,
+      segments: segments.slice(2),
+      lecture,
+      slides,
+      body: () => readBody(init),
+      now: mockSettings.now(),
+    })
+    if (reply) return json(reply.body, reply.status)
   }
 
   /* Metrics */

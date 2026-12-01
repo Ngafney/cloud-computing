@@ -5,8 +5,8 @@ the deployment template (`template.yaml`) and the helper scripts (`scripts/`).
 
 This covers the required MVP (P0 in SPEC.md §16): upload a lecture PDF, get an AI
 explanation for every slide and a study guide, with cost and latency recorded.
-The AI tutor (P1: questions answered from the student's own slides, see "AI tutor" below)
-is built on top of it. Flashcards and quizzes are not built yet.
+The AI tutor and flashcards + practice quizzes (P1) are built on top of it, see
+"AI tutor" and [Flashcards and practice quizzes](#flashcards-and-practice-quizzes) below.
 
 The API itself is described in [docs/API.md](../docs/API.md). That file is the contract
 with the frontend; this code implements it.
@@ -77,6 +77,7 @@ backend/
       answer.py                     checks the model's citations, drops invented ones
       usage.py                      daily question limit and daily metrics
       service.py                    ties it together
+    study/                        flashcards and practice quizzes (see below)
   tests/                          offline tests (no AWS needed)
 web/app.py                        static file server for the built frontend
 scripts/                          owner tools: smoke test, create user, try the pipeline, build the website
@@ -94,7 +95,7 @@ python -m venv .venv
 .venv/Scripts/python -m pytest
 ```
 
-About 380 tests, 35 seconds. AWS is replaced by small in-memory fakes (`tests/fakes.py`):
+About 840 tests, 45 seconds. AWS is replaced by small in-memory fakes (`tests/fakes.py`):
 an S3 that understands ETags and conditional writes, a Bedrock that returns scripted
 answers, and a Lambda client that records invocations. `test_s3_with_moto.py` repeats the
 key S3 checks against the `moto` library (skipped if moto is not installed).
@@ -286,6 +287,69 @@ similarity threshold (`TUTOR_MIN_SIMILARITY`, default 0.15), which was chosen wi
 real Titan scores. If too few or too many slides are retrieved, tune it from the
 `retrieved_slides` numbers.
 
+## Flashcards and practice quizzes
+
+Everything for these two features lives in `src/studypartner/study/`; the rest of the
+backend only has a few hook lines (`handlers/api.py`, `handlers/process.py`).
+
+```text
+study/settings.py    limits and token budgets (environment variables, see below)
+study/content.py     which slides are used: title / section / filler slides are skipped and an
+                     "incremental" chain is represented by its final slide (`slide_kind`, `builds_on`)
+study/prompts.py     system prompts: grounded in the slide notes + study guide, cite slide numbers,
+                     "**Supplemental:**" for added material, untrusted-content rule
+study/validate.py    model reply -> validated cards / questions (also salvages a cut-off reply)
+study/safe_eval.py   safe arithmetic evaluator for numeric answers (never `eval`)
+study/generate.py    the bounded model loops
+study/quiz.py        deterministic grading and the public views (answers hidden until submitted)
+study/store.py       S3 keys and documents
+study/jobs.py        processing-function side
+study/routes.py      API side
+```
+
+How it runs:
+
+- **The API never calls the model** (it times out after 15 s). `POST /lectures/{id}/flashcards`
+  and `POST /lectures/{id}/quizzes` record the request and invoke the processing function
+  asynchronously with `{"type": "flashcards", ...}` or `{"type": "quiz", ..., "quiz_id"}`.
+- **New lectures** get their flashcards inside the `finalize` step, right after the lecture
+  is marked `completed`, so no extra invocation is added to the chain. If fewer than 150 s
+  are left, or the model has a temporary problem, the cards move to one follow-up
+  `flashcards` invocation instead. A failure never fails the lecture: it is recorded as
+  `flashcards_status: "failed"` and the student can ask again from the Flashcards tab.
+- **Idempotent and bounded**, like the rest of the pipeline: one worker at a time (the
+  lecture lease for flashcards, a lease inside the quiz document for a quiz), existing
+  results are never regenerated, invalid model output gets one retry, and a job that keeps
+  failing is marked `failed` after three runs. A quiz job that is retried keeps the
+  questions it already paid for. A lecture that was deduplicated reuses the cards of the
+  lecture it was copied from.
+- **Numeric answers are re-computed.** For a computational question the model must return
+  the calculation as an expression; `safe_eval` computes it and that value is stored as the
+  answer. A question whose expression cannot be computed is dropped (and topped up by a
+  further, bounded model call). Mismatches with the model's own number are counted in the
+  `quiz_questions_checked` log line.
+- **Grading uses no AI**: multiple choice and true/false exactly, numbers with a relative
+  tolerance of 1 %, short and conceptual answers by the student (self-grade).
+- **Cost.** Every call goes through the shared Bedrock wrapper, so the daily budget applies.
+  Tokens and cost are stored on the lecture under `metrics.study_tools`, apart from the
+  processing metrics, so the text / multimodal / hybrid comparison of SPEC §13 is not
+  distorted by how many quizzes a student generated. A typical call is about the size of
+  a study-guide call. At most 10 quizzes per user per day.
+
+Optional environment variables (defaults in `study/settings.py`; they are not template
+parameters, set them on the functions if you need to change one):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FLASHCARDS_ON_FINALIZE` | `true` | make the cards when a lecture finishes processing |
+| `FLASHCARDS_MIN` / `FLASHCARDS_MAX` | `15` / `30` | size of a deck |
+| `FLASHCARDS_MAX_OUTPUT_TOKENS`, `QUIZ_MAX_OUTPUT_TOKENS` | `5000` | output limit per model call |
+| `MAX_QUIZZES_PER_DAY` | `10` | per user, UTC day |
+| `QUIZ_MIN_QUESTIONS` / `QUIZ_MAX_QUESTIONS` | `5` / `20` | allowed `count` |
+| `QUIZ_QUESTIONS_PER_CALL` | `10` | larger quizzes are written in several calls |
+| `QUIZ_NUMERIC_TOLERANCE` | `0.01` | relative tolerance for numeric answers |
+| `STUDY_STALE_GENERATION_S` | `1200` | "generating" for longer than this is shown as failed |
+
 ## Sign-in
 
 - `POST /auth/login {email, password}` returns `{token, user, expires_at}`. The token is
@@ -373,7 +437,7 @@ billed as input tokens, so it is already included in the measured token counts.
 | processing | `lambda:InvokeFunction` | the `<stack>-process` function (itself) |
 | API (tutor) | `bedrock:InvokeModel` | the same Nova models and inference profile |
 | API, processing (tutor) | `bedrock:InvokeModel` | `arn:aws:bedrock:<region>::foundation-model/amazon.titan-embed-text-v2:0` |
-| API (tutor) | `lambda:InvokeFunction` | the `<stack>-process` function (to build a missing search index) |
+| API (tutor) | `lambda:InvokeFunction` | the `<stack>-process` function (to build a missing search index, and to start flashcard and quiz jobs) |
 
 ## Deploying (owner only)
 
@@ -443,9 +507,13 @@ deployment packages; delete it too when the project is over.
 ## Known limits and where to extend
 
 - The S3 "database" suits a class-sized demo, not thousands of users (see the table above).
-- Flashcards, quizzes, tutor, embeddings (P1): add a function next to
-  `generation.write_study_guide`, call it from `Processor._finalize`, store the result
-  under the lecture prefix, and add the route in `handlers/api.py`.
+- Tutor and embeddings (P1): follow the pattern of `study/` (flashcards and quizzes): a
+  generation function, a hook in `Processor._finalize` or a job message, the result stored
+  under the lecture prefix, and routes mixed into `handlers/api.py`.
+- Quizzes of a lecture are listed by reading every quiz document (fine for tens, not for
+  thousands), and there is no endpoint to delete a single quiz: they go with the lecture.
+- The daily quiz counters (`db/usage/quizzes/<date>/<user>.json`) are tiny and are not
+  expired automatically; a lifecycle rule on `db/usage/` could do that.
 - The study guide is one model call; a very long deck is summarised from trimmed slide
   notes (`GUIDE_INPUT_MAX_CHARS`), and a guide that hits the output limit says so at its end.
 - Processing the same file again in the same mode is deduplicated. For repeated timing

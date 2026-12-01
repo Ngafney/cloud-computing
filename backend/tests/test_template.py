@@ -194,7 +194,7 @@ def test_api_cors_allows_the_frontend_calls():
     cors = FUNCTIONS["ApiFunction"]["Properties"]["FunctionUrlConfig"]["Cors"]
     assert cors["AllowOrigins"] == [{"Ref": "AllowedOrigin"}]
     assert cors["AllowHeaders"] == ["authorization", "content-type"]
-    assert cors["AllowMethods"] == ["GET", "POST", "PATCH", "DELETE"]
+    assert cors["AllowMethods"] == ["GET", "POST", "PUT", "PATCH", "DELETE"]    # PUT: flashcard progress
     assert all(len(method) <= 6 for method in cors["AllowMethods"])      # Lambda rejects "OPTIONS"
     assert TEMPLATE["Parameters"]["AllowedOrigin"]["Default"] == "*"
 

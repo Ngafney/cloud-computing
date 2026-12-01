@@ -193,6 +193,134 @@ Errors of `POST /chat`:
 | 429 | `processing_limit_reached` (more than 2 lectures processing at once), `course_limit_reached` (30 courses) |
 | 503 | `try_again` |
 
+## Flashcards
+
+About 15–30 cards per lecture, scaled to the amount of content (SPEC §2.5). New lectures get their cards automatically at the end of processing, right after the study guide. Older lectures (and lectures whose cards failed) get them on request. Cards are written by the processing function, never by the API call itself, so the client polls.
+
+```ts
+type Flashcard = {
+  card_id: string;                 // "c01", "c02", ...
+  front: string; back: string;     // Markdown + LaTeX ($...$)
+  type: "concept" | "definition" | "formula" | "application" | "comparison";
+  slide_numbers: number[];         // slides the card is based on; link to /lectures/{id}?slide=N
+};
+
+type Flashcards = {
+  status: "ready" | "generating" | "not_generated" | "failed";
+  cards: Flashcard[];              // [] unless status = "ready"
+  generated_at: string | null;
+  model_id: string;                // "" until ready
+  progress: { [card_id: string]: "known" | "review" };   // only cards the student has marked
+  error_message: string | null;    // set when status = "failed"
+};
+```
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/lectures/{lecture_id}/flashcards` | – | `Flashcards` |
+| POST | `/lectures/{lecture_id}/flashcards` | – (no body) | `Flashcards`. **202** with `status: "generating"` when generation was started or is already running; **200** when the cards already exist. Safe to call again |
+| PUT | `/lectures/{lecture_id}/flashcards/progress` | `{ card_id, state: "known" \| "review" \| null }` | `{ progress }`: the whole updated map. `null` clears the mark |
+
+- While `status` is `generating`, poll `GET .../flashcards` every 3 s. A generation that has not finished after 20 minutes is reported as `failed`, and `POST` starts it again.
+- A failure to write the cards never fails the lecture: the lecture stays `completed` and only `status: "failed"` is recorded here.
+- Errors: 409 `lecture_not_ready` (POST before the lecture is `completed`), 404 `flashcards_not_ready` and 404 `card_not_found` (PUT), 400 `validation_error`.
+
+## Practice quiz
+
+The student picks the difficulty, the number of questions and the question types (SPEC §2.6). The quiz is written asynchronously by the processing function. Answers, explanations and rubrics are **not sent to the browser until the quiz has been submitted**.
+
+```ts
+type QuestionType = "multiple_choice" | "true_false" | "short_answer" | "computational" | "conceptual";
+type Difficulty = "easy" | "medium" | "hard";
+type Answer = number | boolean | string;   // choice index (0-based) | true/false | number or text
+
+type QuizSummary = {
+  quiz_id: string;
+  status: "generating" | "ready" | "failed";
+  difficulty: Difficulty;
+  count: number;                   // questions in the quiz (the number asked for until it is ready)
+  types: QuestionType[];
+  created_at: string;
+  attempt_count: number;
+  best_score: number | null;       // best percent (0..100) over all attempts; null if never submitted
+  error_message: string | null;    // set when status = "failed"
+};
+
+type Question = {
+  question_id: string;             // "q01", "q02", ...
+  type: QuestionType;
+  prompt: string;                  // Markdown + LaTeX
+  choices?: string[];              // multiple_choice only
+  slide_numbers: number[];
+  difficulty: Difficulty;
+  // Only after the quiz has been submitted at least once:
+  answer?: Answer;                 // choice index | boolean | number | reference answer (text)
+  tolerance?: number;              // computational: accepted relative error, 0.01 = 1 %
+  explanation?: string;            // Markdown + LaTeX
+  rubric?: string;                 // short_answer and conceptual: what a full answer contains
+};
+
+type Quiz = QuizSummary & {
+  lecture_id: string; generated_at: string | null; model_id: string;
+  submitted: boolean;
+  questions: Question[];           // [] unless status = "ready"
+  result: QuizResult | null;       // the latest attempt; null until submitted
+};
+
+type QuizResult = {
+  quiz_id: string; attempt_id: string; submitted_at: string;
+  score: { correct: number; incorrect: number; pending: number; total: number; percent: number };
+  self_grade_required: boolean;    // true while score.pending > 0
+  results: {
+    question_id: string; type: QuestionType;
+    your_answer: Answer | null;    // null = left blank (or not usable)
+    correct: boolean | null;       // null = waiting for the student's own mark
+    self_grade_required: boolean;
+    self_graded: boolean;
+    correct_answer: Answer;
+    tolerance?: number;
+    explanation: string;
+    rubric?: string;
+    slide_numbers: number[];
+  }[];
+};
+```
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| POST | `/lectures/{lecture_id}/quizzes` | `{ difficulty, count, types? }`: `count` is 5..20; `types` defaults to all five (defaults: `"medium"`, `10`) | `{ quiz_id, status: "generating" }` (**202**) |
+| GET | `/lectures/{lecture_id}/quizzes` | – | `{ quizzes: QuizSummary[] }` (newest first) |
+| GET | `/lectures/{lecture_id}/quizzes/{quiz_id}` | – | `Quiz` |
+| POST | `/lectures/{lecture_id}/quizzes/{quiz_id}/submit` | `{ answers: { [question_id]: Answer \| null } }` | `QuizResult`. Stores a new attempt (a quiz can be retaken) |
+| PATCH | `/lectures/{lecture_id}/quizzes/{quiz_id}/submit` | `{ self_grades: { [question_id]: boolean }, attempt_id? }` | `QuizResult` with the student's own marks applied. Without `attempt_id` the latest attempt is used |
+
+### Grading
+Grading is deterministic and done by the server, with no AI call:
+- `multiple_choice`: the chosen index must equal the answer index. `true_false`: the boolean must match.
+- `computational`: `|given − answer| ≤ tolerance × |answer|` (relative tolerance, 1 % unless the question says otherwise). A numeric string such as `"0.161"` is accepted; anything else counts as blank.
+- `short_answer` and `conceptual` are **not auto-graded**. The result has `correct: null` and `self_grade_required: true` with the reference answer and rubric. The student compares and sends their own mark with `PATCH .../submit`. Auto-graded questions cannot be overruled that way.
+- A blank answer is wrong for every type (nothing to self-grade). Unknown question ids are ignored.
+- `score.percent` is `correct / total`. While `score.pending > 0` it can still go up.
+
+### How questions are checked before they are stored
+- For every `computational` question the model must also return the calculation as an arithmetic expression (for example `0.95*0.01 / (0.95*0.01 + 0.05*0.99)`). The backend computes it with a **safe evaluator** (numbers, `+ - * / // % **`, brackets and a short list of maths functions; never `eval`) and stores **that** value as the answer. A question whose expression cannot be computed is dropped.
+- Multiple-choice questions need 3–6 distinct choices and exactly one correct one; "all of the above"-style choices are rejected, and the choices are shuffled.
+- A quiz can therefore end up with fewer questions than asked for; `count` then shows the real number. If fewer than 3 usable questions can be written, the quiz is `failed`.
+
+### Limits and errors
+- At most **10 new quizzes per user per day** (UTC): 429 `quiz_limit_reached`. Retaking a quiz is not limited. The 20 most recent attempts of a quiz are kept.
+- 409 `lecture_not_ready` (lecture not `completed`), 409 `quiz_not_ready` (submit while `generating` or `failed`), 409 `quiz_not_submitted` (PATCH before any submit), 404 `quiz_not_found`, 404 `attempt_not_found`, 400 `validation_error`.
+- A quiz that is still `generating` after 20 minutes is reported as `failed`.
+
+### Storage (backend only)
+```
+users/{user_id}/lectures/{lecture_id}/flashcards.json           { cards, generated_at, model_id }
+users/{user_id}/lectures/{lecture_id}/flashcards_progress.json  { progress }
+users/{user_id}/lectures/{lecture_id}/quizzes/{quiz_id}.json    a quiz with its answers and attempts
+db/usage/quizzes/{yyyy-mm-dd}/{user_id}.json                    quizzes requested by a user that day
+```
+Deleting a lecture (or its course) deletes its cards, progress and quizzes too. The lecture record also holds `flashcards_status` and, under `metrics.study_tools`, the tokens, model calls and estimated cost of flashcard and quiz generation. Those numbers are kept apart from the lecture's processing metrics, so `GET /metrics` still compares processing runs like for like; they do count towards the daily AI budget.
+
 ## Storage layout (backend only)
 Everything lives in **one private S3 bucket**. DynamoDB is blocked in the lab account, so S3 is the database too. Concurrent updates are made safe with S3 conditional writes (`If-Match` / `If-None-Match`).
 ```
