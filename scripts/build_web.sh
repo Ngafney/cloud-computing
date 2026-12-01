@@ -30,6 +30,12 @@ if ! node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.e
   exit 1
 fi
 
+# CloudShell has only 1 GB: drop the previous `sam build` output (rebuilt next anyway)
+# and caches before npm needs the space.
+if [ "${KEEP_NODE_MODULES:-0}" != "1" ]; then
+  rm -rf "$ROOT/.aws-sam" "$HOME/.npm/_cacache" "$HOME/.cache/pip"
+fi
+
 cd "$FRONTEND"
 echo "==> Installing frontend dependencies (npm ci)"
 npm ci
