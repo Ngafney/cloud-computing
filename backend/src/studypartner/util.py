@@ -5,6 +5,7 @@ import json
 import os
 import re
 import traceback
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -35,6 +36,38 @@ def ms_between(start_iso: Optional[str], end_iso: Optional[str]) -> Optional[int
     except ValueError:
         return None
     return max(0, int((end - start).total_seconds() * 1000))
+
+
+def seconds_since(iso_time: Any, now: float) -> float:
+    """Seconds between an ISO-8601 time and `now` (epoch seconds); infinity if it cannot be read."""
+    try:
+        moment = datetime.fromisoformat(str(iso_time).replace("Z", "+00:00"))
+    except ValueError:
+        return float("inf")
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return now - moment.timestamp()
+
+
+_DIGITS_RE = re.compile(r"([0-9]+)")
+
+
+def natural_key(text: Any) -> tuple:
+    """Sort key for titles: ignores case and accents, and compares numbers as numbers.
+
+    "CH 2" comes before "CH 10", and "Lecture 9" before "lecture 10". It is the
+    backend's version of the frontend's
+    `a.localeCompare(b, undefined, {numeric: true, sensitivity: "base"})`.
+    """
+    plain = unicodedata.normalize("NFKD", str(text or ""))
+    plain = "".join(ch for ch in plain if not unicodedata.combining(ch)).casefold()
+    key = []
+    for part in _DIGITS_RE.split(" ".join(plain.split())):
+        if not part:
+            continue
+        # (0, number) sorts before (1, text): digits come before letters, as in a dictionary.
+        key.append((0, int(part), "") if part[0] in "0123456789" else (1, 0, part))
+    return tuple(key)
 
 
 def new_id() -> str:

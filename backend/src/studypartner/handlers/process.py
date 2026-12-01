@@ -2,11 +2,14 @@
 
 It is invoked asynchronously in three ways (see docs in backend/README.md):
 
-  start     S3 "object created" event for .../original.pdf
-            validate the PDF, reuse earlier results if it is a duplicate,
-            otherwise look at the whole deck once (which slides are titles,
-            section dividers, filler or animation builds: slide_analysis.py),
-            mark the lecture `processing` and send the first batch.
+  start     S3 "object created" event for .../original.pdf, or
+            {"type": "start", "user_id", "lecture_id"} for a lecture that waited in line.
+            First it needs a processing slot (lecture_queue.py): if the user
+            already has two lectures in progress, the lecture is marked `queued`
+            and nothing else happens. With a slot: validate the PDF, reuse
+            earlier results if it is a duplicate, otherwise look at the whole
+            deck once (which slides are titles, section dividers, filler or
+            animation builds: slide_analysis.py) and send the first batch.
   batch     {"type": "batch", "user_id", "lecture_id", "start"}
             explain a few slides, then send the next batch (or finalize).
   finalize  {"type": "finalize", "user_id", "lecture_id"}
@@ -16,6 +19,13 @@ Every step is idempotent: slides that already exist in S3 are skipped, and an
 existing study guide is not regenerated. One lecture is worked on by one
 invocation at a time (a short lease in lecture.json), so duplicate events
 cannot double the AI cost.
+
+When a lecture completes or fails, its slot goes to the user's oldest waiting
+lecture: this function takes the slot for it and sends its "start" message.
+Every message carries `hops`, the number of invocations in the chain so far.
+Lambda stops a chain after about 16, so a finished lecture only hands over
+inside its own chain when a whole lecture still fits; otherwise the API starts
+the waiting lecture on the student's next request (a new chain).
 
 Flashcards and practice quizzes (study/jobs.py) hook in at two places: the
 cards of a new lecture are made at the end of `finalize`, and the messages
@@ -32,14 +42,16 @@ from .. import pdf as pdf_tools
 from .. import prompts, slide_analysis
 from .. import storage as keys
 from ..bedrock import BedrockClient
-from ..config import Config
+from ..config import LECTURE_CHAIN_HOPS, Config
 from ..errors import ProcessingError, TransientError
 from ..invoker import LambdaInvoker
+from ..lecture_queue import WAITING_STATUS, LectureQueue
 from ..repo import S3Repo
 from ..storage import S3Storage
 from ..tutor import index as tutor_index
 from ..study import jobs as study_jobs
-from ..util import error_code, is_valid_id, log_event, ms_between, new_id, now_iso, where_it_failed
+from ..util import (error_code, is_valid_id, log_event, ms_between, new_id, now_iso, seconds_since,
+                    where_it_failed)
 
 RETRIES_MESSAGE = (
     "Processing this lecture failed after several attempts. Please delete it and upload it again later."
@@ -62,6 +74,7 @@ class Processor:
         self.repo = repo
         self.bedrock = bedrock
         self.invoker = invoker
+        self.queue = LectureQueue(cfg, repo)
 
     # --- entry point ---------------------------------------------------------
     def handle(self, event: Any, context: Any = None) -> dict:
@@ -95,16 +108,22 @@ class Processor:
                 if parsed is None:
                     log_event("ignored_event", reason="not_a_lecture_pdf")
                     continue
-                yield {"type": "start", "user_id": parsed[0], "lecture_id": parsed[1]}
+                yield {"type": "start", "user_id": parsed[0], "lecture_id": parsed[1], "hops": 1}
             return
         study_message = study_jobs.parse_message(event) if self.study is not None else None
         if study_message is not None:       # {"type": "flashcards" | "quiz", ...}
             yield study_message
             return
         kind = event.get("type")
-        if kind in ("batch", "finalize", "embed") and is_valid_id(event.get("user_id")) \
+        if kind in ("start", "batch", "finalize", "embed") and is_valid_id(event.get("user_id")) \
                 and is_valid_id(event.get("lecture_id")):
             message = {"type": kind, "user_id": event["user_id"], "lecture_id": event["lecture_id"]}
+            if kind != "embed":
+                # How many invocations this chain has had, this one included (see _chain_has_room).
+                try:
+                    message["hops"] = max(1, int(event.get("hops") or 1))
+                except (TypeError, ValueError):
+                    message["hops"] = 1
             if kind == "batch":
                 try:
                     message["start"] = max(1, int(event.get("start") or 1))
@@ -125,6 +144,7 @@ class Processor:
                                            deadline=self._deadline(context))
             return
         stage = f"batch:{message['start']}" if kind == "batch" else kind
+        hops = int(message.get("hops") or 1)
         owner = str(getattr(context, "aws_request_id", "") or new_id())
         # The lease ends when this invocation must have ended, so a crashed run never blocks a retry.
         lease_s = self._remaining_ms(context) / 1000.0 + 5.0
@@ -142,18 +162,20 @@ class Processor:
         try:
             try:
                 if kind == "start":
-                    next_message = self._start(lecture)
+                    next_message = self._start(lecture, hops)
                 elif kind == "batch":
                     next_message = self._batch(lecture, message["start"], context)
                 else:
-                    next_message = self._finalize(lecture, context)
+                    next_message = self._finalize(lecture, context, hops)
             finally:
                 # Release BEFORE sending the next step, or that step would find the lecture busy.
                 self.repo.release_lease(user_id, lecture_id, owner)
             if next_message is not None:
+                if next_message["type"] in ("batch", "finalize"):
+                    next_message["hops"] = hops + 1
                 self.invoker.send(next_message)
         except ProcessingError as exc:      # permanent: retrying cannot help
-            self._fail(lecture, exc.user_message, exc.reason, stage)
+            self._fail(lecture, exc.user_message, exc.reason, stage, hops)
         except Exception as exc:            # maybe temporary: let Lambda retry, but not forever
             attempts = self.repo.bump_attempts(user_id, lecture_id, stage)
             log_event("stage_error", lecture_id=lecture_id, stage=stage, attempts=attempts,
@@ -161,11 +183,11 @@ class Processor:
             if attempts == 0:
                 return                      # the lecture was deleted meanwhile
             if attempts >= self.cfg.max_attempts:
-                self._fail(lecture, RETRIES_MESSAGE, "max_attempts", stage)
+                self._fail(lecture, RETRIES_MESSAGE, "max_attempts", stage, hops)
                 return
             raise
 
-    def _fail(self, lecture: dict, message: str, reason: str, stage: str) -> None:
+    def _fail(self, lecture: dict, message: str, reason: str, stage: str, hops: int = 1) -> None:
         saved = self.repo.update_lecture(
             lecture["user_id"], lecture["lecture_id"],
             {"status": "failed", "error_message": message, "lease": None},
@@ -173,6 +195,92 @@ class Processor:
         )
         if saved is not None:
             self._log_job("lecture_failed", saved, reason=reason, stage=stage)
+            self._start_waiting(lecture["user_id"], hops)       # its slot is free again
+
+    # --- the queue: who gets a processing slot (lecture_queue.py) -------------
+    def _chain_has_room(self, hops: int) -> bool:
+        """Can a whole lecture still run in this chain of invocations?
+
+        Lambda stops a chain of self-invocations after about 16 (recursive loop
+        detection), silently. A lecture that was started too late in a chain
+        would be cut off half-way and sit in "processing" until it is reported
+        as stuck. MAX_CHAIN_HOPS=0 switches the check off (only if recursive
+        loop detection is set to "Allow" for this function).
+        """
+        return self.cfg.max_chain_hops <= 0 or hops + LECTURE_CHAIN_HOPS <= self.cfg.max_chain_hops
+
+    def _send_start(self, lecture: dict, hops: int) -> bool:
+        """Send the "start" message of a lecture whose slot this invocation has just taken."""
+        try:
+            self.invoker.send({"type": "start", "user_id": lecture["user_id"],
+                               "lecture_id": lecture["lecture_id"], "hops": hops})
+        except Exception as exc:
+            # Back in line: the API starts it on the student's next request.
+            self.queue.release(lecture)
+            log_event("queue_start_not_sent", lecture_id=lecture["lecture_id"], error=type(exc).__name__,
+                      aws_code=error_code(exc))
+            return False
+        log_event("lecture_dequeued", lecture_id=lecture["lecture_id"], hops=hops)
+        return True
+
+    def _may_start(self, lecture: dict, mine: Optional[str] = None) -> bool:
+        """May this invocation take a slot for `lecture` and send its "start" message?
+
+        Not for a lecture whose own upload event is still on its way (the API
+        noticed the file first and put it in line): that event starts it, and a
+        second "start" next to it would only begin a second chain of
+        invocations for the same lecture. If the event never comes, the API
+        starts the lecture after the same few seconds (QUEUE_KICK_GRACE_S).
+        """
+        if lecture.get("lecture_id") == mine or lecture.get("upload_seen"):
+            return True
+        return seconds_since(lecture.get("queued_at"), time.time()) >= self.cfg.queue_kick_grace_s
+
+    def _start_waiting(self, user_id: str, hops: int) -> None:
+        """A slot became free: give it to the lecture that has waited longest. Never raises."""
+        try:
+            if not self._chain_has_room(hops):
+                log_event("queue_handoff_deferred", hops=hops)
+                return
+            for claimed in self.queue.claim_waiting(user_id, eligible=self._may_start):
+                self._send_start(claimed, hops + 1)
+        except Exception as exc:    # the finished lecture must stay finished whatever happens here
+            log_event("queue_error", error=type(exc).__name__, aws_code=error_code(exc),
+                      where=where_it_failed(exc))
+
+    def _take_slot(self, lecture: dict, hops: int) -> Optional[dict]:
+        """The PDF of `lecture` is in S3. Returns the lecture once it has a slot, or None if it must wait.
+
+        Called with the lecture's lease held. Slots go to the oldest upload
+        first, so this may start other, older lectures instead of (or as well
+        as) this one.
+        """
+        user_id, lecture_id = lecture["user_id"], lecture["lecture_id"]
+        if lecture.get("status") == "awaiting_upload":      # join the line
+            self.repo.update_lecture(
+                user_id, lecture_id, {"status": WAITING_STATUS, "queued_at": now_iso(), "upload_seen": True},
+                expected_status=("awaiting_upload",))
+        mine = None
+        for claimed in self.queue.claim_waiting(user_id, eligible=lambda other: self._may_start(other, lecture_id)):
+            if claimed["lecture_id"] == lecture_id:
+                mine = claimed
+            else:
+                self._send_start(claimed, hops + 1)
+        if mine is not None:
+            return mine
+        current = self.repo.get_lecture(user_id, lecture_id)
+        if current is not None and current.get("status") == "processing" and not current.get("slide_count"):
+            # Another invocation took the slot for this lecture a moment ago. Its "start"
+            # message will find the lecture busy (we hold the lease), so the work is done here.
+            return current
+        if current is not None and current.get("status") == WAITING_STATUS:
+            if not current.get("upload_seen"):
+                # The upload event has been handled: from now on the API may start this lecture
+                # as soon as a slot is free (it leaves a fresh upload to its own event for a moment).
+                self.repo.update_lecture(user_id, lecture_id, {"upload_seen": True},
+                                         expected_status=(WAITING_STATUS,))
+            log_event("lecture_queued", lecture_id=lecture_id)
+        return None
 
     @staticmethod
     def _log_job(event: str, lecture: dict, **extra: Any) -> None:
@@ -206,7 +314,7 @@ class Processor:
         return numbers
 
     # --- step 1: start -------------------------------------------------------
-    def _start(self, lecture: dict) -> Optional[dict]:
+    def _start(self, lecture: dict, hops: int = 1) -> Optional[dict]:
         user_id, lecture_id = lecture["user_id"], lecture["lecture_id"]
         status = lecture.get("status")
         first_batch = {"type": "batch", "user_id": user_id, "lecture_id": lecture_id, "start": 1}
@@ -216,18 +324,22 @@ class Processor:
             # A duplicate upload event, or a retry of this step: restart the chain.
             # It is cheap because finished slides are skipped.
             return first_batch
+        if status in ("awaiting_upload", WAITING_STATUS):
+            lecture = self._take_slot(lecture, hops)
+            if lecture is None:
+                return None     # no free slot: it waits in line and is started when one frees up
 
         data = self.storage.get_bytes(keys.pdf_key(user_id, lecture_id))
         if data is None:
             raise ProcessingError(MISSING_PDF_MESSAGE, reason="pdf_missing")
         document = pdf_tools.validate_pdf(data, self.cfg.max_pdf_bytes, self.cfg.max_slides_per_pdf)
         try:
-            return self._start_with_document(lecture, document, data, first_batch)
+            return self._start_with_document(lecture, document, data, first_batch, hops)
         finally:
             document.close()
 
     def _start_with_document(self, lecture: dict, document: Any, data: bytes,
-                             first_batch: dict) -> Optional[dict]:
+                             first_batch: dict, hops: int = 1) -> Optional[dict]:
         user_id, lecture_id = lecture["user_id"], lecture["lecture_id"]
         slide_count = document.page_count
         file_hash = pdf_tools.sha256_hex(data)
@@ -248,6 +360,8 @@ class Processor:
                 metrics["model_id"] = model_label
                 metrics["deduplicated_from"] = source["lecture_id"]
                 metrics["processing_ms"] = ms_between(started_at, completed_at)
+                if self.study is not None:
+                    self.study.on_lecture_completing(doc)
 
             saved = self.repo.update_lecture(
                 user_id, lecture_id,
@@ -260,6 +374,9 @@ class Processor:
             )
             if saved is not None:
                 self._log_job("lecture_completed", saved, deduplicated=True)
+                self._start_waiting(user_id, hops)      # a copy is done at once: pass the slot on
+                if self.study is not None:              # study tools the student asked for while it waited
+                    return self.study.after_lecture_copied(saved, self.invoker.send)
             return None
 
         # One cheap look at the whole deck before any model call. Later batches read the result.
@@ -425,7 +542,7 @@ class Processor:
         return {"type": "finalize", "user_id": user_id, "lecture_id": lecture_id}
 
     # --- step 3: study guide -------------------------------------------------
-    def _finalize(self, lecture: dict, context: Any) -> Optional[dict]:
+    def _finalize(self, lecture: dict, context: Any, hops: int = 1) -> Optional[dict]:
         user_id, lecture_id = lecture["user_id"], lecture["lecture_id"]
         slide_count = int(lecture.get("slide_count") or 0)
         if lecture.get("status") not in ("processing", "generating_study_guide") or slide_count < 1:
@@ -473,6 +590,8 @@ class Processor:
             metrics["text_slides"] = slide_count - multimodal - skipped
             metrics["incremental_slides"] = incremental
             metrics["processing_ms"] = ms_between(doc.get("started_at"), completed_at)
+            if self.study is not None:
+                self.study.on_lecture_completing(doc)
 
         saved = self.repo.update_lecture(
             user_id, lecture_id,
@@ -483,6 +602,10 @@ class Processor:
         )
         if saved is not None:
             self._log_job("lecture_completed", saved, deduplicated=False)
+            # Its slot is free: the next waiting lecture starts while the extras below are made.
+            self._start_waiting(user_id, hops)
+            if self.study is not None:      # quizzes the student asked for while the lecture was processed
+                self.study.start_waiting_quizzes(saved, self.invoker.send)
             # The AI tutor's search index. Best effort: the lecture is completed and stays completed.
             tutor_index.build_index_safely(self.storage, self.repo, self.bedrock, self.cfg, user_id, lecture_id,
                                            slides=slides, deadline=self._deadline(context))

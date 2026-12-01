@@ -8,6 +8,7 @@ import { CourseFormDialog } from '@/components/course/CourseFormDialog'
 import { DeleteCourseDialog } from '@/components/course/DeleteCourseDialog'
 import { DeleteLectureDialog } from '@/components/lecture/DeleteLectureDialog'
 import { LectureRow } from '@/components/lecture/LectureRow'
+import { RenameLectureDialog } from '@/components/lecture/RenameLectureDialog'
 import { UploadPanel, type UploadPanelHandle } from '@/components/lecture/UploadPanel'
 import { Button, buttonClasses } from '@/components/ui/button'
 import { Menu } from '@/components/ui/menu'
@@ -15,16 +16,32 @@ import { Callout, Card, EmptyState, PageContainer, Skeleton } from '@/components
 import { useUploads, type UploadItem } from '@/features/uploads'
 import { pluralize } from '@/lib/format'
 import { useDocumentTitle } from '@/lib/hooks'
-import { isActiveStatus } from '@/lib/lecture'
 import { courseTutorPath } from '@/lib/routes'
 
-/** Files on their way to this course that don't have a lecture row yet, or that failed before getting one. */
+/**
+ * Files on their way to this course that don't have a lecture row yet, or that
+ * failed before getting one. Files are sent one after another, so a pile of
+ * them is summed up in one line instead of a row each.
+ */
 function PendingUploads({ items, onDismiss }: { items: UploadItem[]; onDismiss: (localId: string) => void }) {
   if (items.length === 0) return null
+  const waiting = items.filter((item) => item.phase === 'waiting')
+  // Shown one by one: what failed, what is being sent right now, and a short wait list.
+  const shown = waiting.length > 2 ? items.filter((item) => item.phase !== 'waiting') : items
   return (
     <ul className="mb-3 space-y-2" aria-label="Uploads in progress">
-      {items.map((item) => (
-        <li
+      {shown.length < items.length && (
+        <li className="flex items-start gap-3 rounded-xl border border-border bg-surface px-4 py-3 text-sm">
+          <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-muted-foreground" aria-hidden="true" />
+          <div className="min-w-0 flex-1">
+            <p className="font-medium text-foreground">{pluralize(waiting.length, 'more file')} to upload</p>
+            <p className="truncate text-[13px] text-muted-foreground">
+              They are sent one after another. Next: {waiting[0]!.title}
+            </p>
+          </div>
+        </li>
+      )}
+      {shown.map((item) => (        <li
           key={item.localId}
           className="flex items-start gap-3 rounded-xl border border-border bg-surface px-4 py-3 text-sm"
         >
@@ -77,6 +94,7 @@ export default function CoursePage() {
   const [editOpen, setEditOpen] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [deletingLecture, setDeletingLecture] = useState<Lecture | null>(null)
+  const [renamingLecture, setRenamingLecture] = useState<Lecture | null>(null)
   useDocumentTitle(course?.name ?? 'Course')
 
   if (!courseId) return <Navigate to="/courses" replace />
@@ -138,9 +156,18 @@ export default function CoursePage() {
   )
   const hasLectures = list.length > 0
   const empty = lectures.isSuccess && !hasLectures && pending.length === 0
-  const working = list.filter((lecture) => isActiveStatus(lecture.status)).length
+  const queued = list.filter((lecture) => lecture.status === 'queued').length
+  const working = list.filter(
+    (lecture) => lecture.status === 'processing' || lecture.status === 'generating_study_guide',
+  ).length
   const count = lectures.isSuccess ? list.length : course.lecture_count
-  const meta = [pluralize(count, 'lecture'), working > 0 && `${working} being processed`].filter(Boolean).join(' · ')
+  const meta = [
+    pluralize(count, 'lecture'),
+    working > 0 && `${working} being processed`,
+    queued > 0 && `${queued} waiting in line`,
+  ]
+    .filter(Boolean)
+    .join(' · ')
 
   return (
     <PageContainer>
@@ -223,7 +250,13 @@ export default function CoursePage() {
           <Card className="mb-3">
             <ul className="divide-y divide-border">
               {list.map((lecture) => (
-                <LectureRow key={lecture.lecture_id} lecture={lecture} quickLinks onDelete={setDeletingLecture} />
+                <LectureRow
+                  key={lecture.lecture_id}
+                  lecture={lecture}
+                  quickLinks
+                  onRename={setRenamingLecture}
+                  onDelete={setDeletingLecture}
+                />
               ))}
             </ul>
           </Card>
@@ -240,6 +273,7 @@ export default function CoursePage() {
         onClose={() => setDeleteOpen(false)}
         onDeleted={() => navigate('/courses', { replace: true })}
       />
+      <RenameLectureDialog lecture={renamingLecture} onClose={() => setRenamingLecture(null)} />
       <DeleteLectureDialog lecture={deletingLecture} onClose={() => setDeletingLecture(null)} />
     </PageContainer>
   )

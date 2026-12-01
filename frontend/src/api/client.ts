@@ -14,6 +14,7 @@ import type {
   LectureStatusResponse,
   MetricsResponse,
   PdfUrlResponse,
+  RenameLectureBody,
   Slide,
   SlidesResponse,
   StudyGuide,
@@ -59,6 +60,11 @@ export const api = {
   },
   getLecture(lectureId: string, signal?: AbortSignal): Promise<Lecture> {
     return apiJson<Lecture>(`/lectures/${id(lectureId)}`, { signal })
+  },
+  /** Changes the title. Works in every status, also while the lecture is being processed. */
+  renameLecture(lectureId: string, title: string): Promise<Lecture> {
+    const body: RenameLectureBody = { title }
+    return apiJson<Lecture>(`/lectures/${id(lectureId)}`, { method: 'PATCH', body })
   },
   getLectureStatus(lectureId: string, signal?: AbortSignal): Promise<LectureStatusResponse> {
     return apiJson<LectureStatusResponse>(`/lectures/${id(lectureId)}/status`, { signal })

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import random
 import time
-from typing import Any, Callable, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Iterable, List, Optional, Set, Tuple
 
 from . import storage as keys
 from .errors import TransientError
@@ -184,6 +184,24 @@ class S3Repo:
             return True
 
         self.update_lecture(user_id, lecture_id, mutate=mutate)
+
+    # --- processing queue: what the API's safety net started, and when ---------
+    def recent_queue_kicks(self, user_id: str, now: float, window_s: float) -> Set[str]:
+        """Ids of the lectures the API started (or tried to start) in the last `window_s` seconds."""
+        found = self.storage.get_json(keys.queue_kick_key(user_id))
+        kicked = found[0].get("kicked") if found and isinstance(found[0], dict) else None
+        return {lecture_id for lecture_id, at in (kicked or {}).items() if now - float(at or 0) < window_s}
+
+    def record_queue_kicks(self, user_id: str, lecture_ids: Iterable[str], now: float, window_s: float) -> None:
+        lecture_ids = list(lecture_ids)
+
+        def mutate(doc: dict) -> None:
+            kept = {lecture_id: at for lecture_id, at in (doc.get("kicked") or {}).items()
+                    if now - float(at or 0) < window_s}
+            kept.update({lecture_id: round(now, 3) for lecture_id in lecture_ids})
+            doc["kicked"] = kept
+
+        self._update(keys.queue_kick_key(user_id), mutate, default=lambda: {"kicked": {}})
 
     # --- daily spend guard ---------------------------------------------------
     def get_daily_spend(self, day: str) -> float:

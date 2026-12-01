@@ -14,8 +14,8 @@ from studypartner.validation import notice_slide
 
 COURSE_KEYS = {"course_id", "name", "description", "lecture_count", "created_at", "updated_at"}
 LECTURE_KEYS = {
-    "lecture_id", "course_id", "title", "original_filename", "status", "processing_mode", "slide_count",
-    "processed_slides", "error_message", "created_at", "updated_at", "completed_at", "metrics",
+    "lecture_id", "course_id", "title", "original_filename", "status", "queue_position", "processing_mode",
+    "slide_count", "processed_slides", "error_message", "created_at", "updated_at", "completed_at", "metrics",
 }
 METRIC_KEYS = {
     "text_slides", "multimodal_slides", "input_tokens", "output_tokens", "model_invocations",
@@ -162,6 +162,7 @@ def test_upload_creates_a_lecture_and_a_presigned_post(course, s3, cfg):
     lecture = payload["lecture"]
     assert set(lecture) == LECTURE_KEYS and set(lecture["metrics"]) == METRIC_KEYS
     assert lecture["status"] == "awaiting_upload" and lecture["processing_mode"] == "multimodal"
+    assert lecture["queue_position"] is None
     assert lecture["slide_count"] is None and lecture["processed_slides"] == 0
     assert lecture["error_message"] is None and lecture["completed_at"] is None
     assert lecture["title"] == "Markov Chains" and lecture["original_filename"] == "lecture_12.pdf"
@@ -229,21 +230,18 @@ def test_lecture_limit_per_user(course, repo, cfg):
     assert client.post("/lectures/upload", upload_body(course_id))[0] == 201
 
 
-def test_at_most_two_lectures_are_processed_at_once(course, repo, cfg):
+def test_uploads_are_never_refused_because_other_lectures_are_being_processed(course, repo, cfg):
+    """A whole course's chapters can be dropped at once: the ones without a free slot wait in line."""
     client, course_id = course
     user_id = client.user["user_id"]
-    first = client.post("/lectures/upload", upload_body(course_id))[1]["lecture"]
-    second = client.post("/lectures/upload", upload_body(course_id))[1]["lecture"]
-    status, payload = client.post("/lectures/upload", upload_body(course_id))
-    assert status == 429 and error_of(payload) == "processing_limit_reached"
-    assert "2 lectures" in payload["error"]["message"]
-
-    repo.update_lecture(user_id, first["lecture_id"], {"status": "processing"})
-    assert client.post("/lectures/upload", upload_body(course_id))[0] == 429
-    repo.update_lecture(user_id, first["lecture_id"], {"status": "completed"})     # a slot is free again
-    assert client.post("/lectures/upload", upload_body(course_id))[0] == 201
-    repo.update_lecture(user_id, second["lecture_id"], {"status": "failed"})
-    assert client.post("/lectures/upload", upload_body(course_id))[0] == 201
+    created = []
+    for index in range(14):
+        status, payload = client.post("/lectures/upload", upload_body(course_id, title=f"Chapter {index + 1}"))
+        assert status == 201, payload
+        created.append(payload["lecture"]["lecture_id"])
+        if index < cfg.max_active_lectures_per_user:       # the first two are already being processed
+            repo.update_lecture(user_id, created[-1], {"status": "processing"})
+    assert len(client.get(f"/courses/{course_id}/lectures")[1]["lectures"]) == 14
 
 
 def test_abandoned_uploads_do_not_block_new_ones(course, repo, s3):
@@ -269,13 +267,15 @@ def lecture(course):
 
 def test_status_moves_to_queued_once_the_file_is_in_s3(lecture, storage):
     client, _, lecture_id = lecture
-    expected = {"status": "awaiting_upload", "slide_count": None, "processed_slides": 0, "error_message": None}
+    expected = {"status": "awaiting_upload", "slide_count": None, "processed_slides": 0, "error_message": None,
+                "queue_position": None}
     assert client.get(f"/lectures/{lecture_id}/status") == (200, expected)
     assert client.get(f"/lectures/{lecture_id}/pdf")[0] == 404                       # nothing uploaded yet
 
     storage.put(keys.pdf_key(client.user["user_id"], lecture_id), b"%PDF-1.7 ...", "application/pdf")
-    assert client.get(f"/lectures/{lecture_id}/status")[1]["status"] == "queued"
+    assert client.get(f"/lectures/{lecture_id}/status")[1] == {**expected, "status": "queued", "queue_position": 1}
     assert client.get(f"/lectures/{lecture_id}")[1]["status"] == "queued"
+    assert client.get(f"/lectures/{lecture_id}")[1]["queue_position"] == 1
 
 
 def test_pdf_url_is_presigned_for_five_minutes(lecture, storage, s3):
@@ -308,7 +308,8 @@ def test_slides_and_study_guide(lecture, storage, repo):
     assert client.get(f"/lectures/{lecture_id}/slides/0")[0] == 404
     assert client.get(f"/lectures/{lecture_id}/slides/abc")[0] == 404
     assert client.get(f"/lectures/{lecture_id}/status")[1] == {
-        "status": "processing", "slide_count": 3, "processed_slides": 2, "error_message": None}
+        "status": "processing", "slide_count": 3, "processed_slides": 2, "error_message": None,
+        "queue_position": None}
 
     # A guide file alone is not enough: the lecture must be completed.
     storage.put_text(keys.guide_key(user_id, lecture_id), "# Study Guide: Markov Chains\n...")
@@ -321,20 +322,151 @@ def test_slides_and_study_guide(lecture, storage, repo):
         "model_id": "text-model"})
 
 
-def test_course_lectures_are_listed_newest_first(course, repo):
+def test_course_lectures_are_listed_alphabetically_with_numbers_as_numbers(course, repo):
     client, course_id = course
     other_course = client.post("/courses", {"name": "Other"})[1]["course_id"]
     user_id = client.user["user_id"]
-    for lecture_id, created, in_course in (("a", "2026-01-01", course_id), ("b", "2026-03-01", course_id),
-                                           ("c", "2026-02-01", course_id), ("d", "2026-04-01", other_course)):
-        repo.put_lecture({"user_id": user_id, "lecture_id": lecture_id, "course_id": in_course,
+    for lecture_id, title, created, in_course in (
+            ("a", "CH 10 Queues", "2026-01-01", course_id), ("b", "ch 2 Markov chains", "2026-03-01", course_id),
+            ("c", "CH 9 Renewal", "2026-02-01", course_id), ("d", "CH 1 Intro", "2026-04-01", other_course),
+            ("e", "Appendix", "2026-05-01", course_id), ("f", "CH 2 Markov Chains", "2026-01-15", course_id)):
+        repo.put_lecture({"user_id": user_id, "lecture_id": lecture_id, "course_id": in_course, "title": title,
                           "status": "completed", "created_at": created + "T00:00:00.000Z"})
     status, payload = client.get(f"/courses/{course_id}/lectures")
-    assert status == 200 and [l["lecture_id"] for l in payload["lectures"]] == ["b", "c", "a"]
+    # "CH 2" before "CH 9" before "CH 10"; case does not matter; equal titles: the older upload first.
+    assert status == 200 and [l["lecture_id"] for l in payload["lectures"]] == ["e", "f", "b", "c", "a"]
     assert all(set(l) == LECTURE_KEYS for l in payload["lectures"])
     counts = {c["course_id"]: c["lecture_count"] for c in client.get("/courses")[1]["courses"]}
-    assert counts == {course_id: 3, other_course: 1}
+    assert counts == {course_id: 5, other_course: 1}
     assert client.get("/courses/missing/lectures")[0] == 404
+
+
+# --- renaming a lecture ---------------------------------------------------------------------
+
+def test_a_lecture_can_be_renamed(lecture, s3):
+    client, course_id, lecture_id = lecture
+    before = client.get(f"/lectures/{lecture_id}")[1]
+    status, renamed = client.patch(f"/lectures/{lecture_id}", {"title": "  CH 3:   Markov   chains  "})
+    assert status == 200 and set(renamed) == LECTURE_KEYS
+    assert renamed["title"] == "CH 3: Markov chains"                               # trimmed, single spaces
+    assert renamed["updated_at"] >= before["updated_at"]
+    unchanged = ("lecture_id", "course_id", "original_filename", "status", "processing_mode", "slide_count",
+                 "processed_slides", "error_message", "created_at", "completed_at", "metrics", "queue_position")
+    assert {key: renamed[key] for key in unchanged} == {key: before[key] for key in unchanged}
+    assert client.get(f"/lectures/{lecture_id}")[1]["title"] == "CH 3: Markov chains"
+    assert s3.json(keys.lecture_key(client.user["user_id"], lecture_id))["original_filename"] == "lecture_12.pdf"
+
+    # The course list is alphabetical, so a new title can move the lecture.
+    other = client.post("/lectures/upload", upload_body(course_id, title="CH 10: Queues"))[1]["lecture"]
+    titles = [l["title"] for l in client.get(f"/courses/{course_id}/lectures")[1]["lectures"]]
+    assert titles == ["CH 3: Markov chains", "CH 10: Queues"]
+    assert client.patch(f"/lectures/{other['lecture_id']}", {"title": "CH 1: Review"})[0] == 200
+    titles = [l["title"] for l in client.get(f"/courses/{course_id}/lectures")[1]["lectures"]]
+    assert titles == ["CH 1: Review", "CH 3: Markov chains"]
+
+
+@pytest.mark.parametrize("body", [{}, {"title": ""}, {"title": "   "}, {"title": None}, {"title": 7},
+                                  {"title": ["a"]}, {"title": "t" * 201}, {"name": "wrong field"}])
+def test_rename_validation(lecture, body):
+    client, _, lecture_id = lecture
+    status, payload = client.patch(f"/lectures/{lecture_id}", body)
+    assert status == 400 and error_of(payload) == "validation_error"
+    assert client.get(f"/lectures/{lecture_id}")[1]["title"] == "Markov Chains"    # nothing changed
+
+
+def test_rename_limits_and_bodies(lecture):
+    client, _, lecture_id = lecture
+    assert client.patch(f"/lectures/{lecture_id}", {"title": "t" * 200})[1]["title"] == "t" * 200
+    assert client.patch(f"/lectures/{lecture_id}", {"title": "x"})[1]["title"] == "x"
+    status, payload = client.patch(f"/lectures/{lecture_id}", "{not json")
+    assert status == 400 and error_of(payload) == "invalid_json"
+    assert client.patch(f"/lectures/{lecture_id}")[0] == 400                        # a body is required
+    # Other fields in the body are ignored: only the title can be changed this way.
+    status, payload = client.patch(f"/lectures/{lecture_id}", {"title": "Kept", "status": "completed",
+                                                              "course_id": "elsewhere", "user_id": "someone"})
+    assert status == 200 and payload["status"] == "awaiting_upload" and payload["title"] == "Kept"
+
+
+def test_only_the_owner_can_rename(lecture, sign_in):
+    alice, _, lecture_id = lecture
+    bob = sign_in("bob@example.com")
+    status, payload = bob.patch(f"/lectures/{lecture_id}", {"title": "Mine now"})
+    assert status == 404 and error_of(payload) == "not_found"
+    assert bob.patch("/lectures/11111111-1111-4111-8111-111111111111", {"title": "x"})[0] == 404
+    assert alice.get(f"/lectures/{lecture_id}")[1]["title"] == "Markov Chains"
+
+
+@pytest.mark.parametrize("stored", [
+    {"status": "awaiting_upload"},
+    {"status": "queued", "queued_at": "2026-01-01T00:00:00.000Z"},
+    {"status": "processing", "slide_count": 12, "processed_slides": 5, "lease": {"owner": "x", "expires_at": 9e12}},
+    {"status": "generating_study_guide", "slide_count": 12, "processed_slides": 12},
+    {"status": "completed", "slide_count": 12, "processed_slides": 12, "completed_at": "2026-01-02T00:00:00.000Z"},
+    {"status": "failed", "error_message": "It broke.", "slide_count": 12, "processed_slides": 3},
+])
+def test_renaming_works_in_every_status_and_leaves_the_status_alone(lecture, repo, s3, lambda_client, stored):
+    client, _, lecture_id = lecture
+    user_id = client.user["user_id"]
+    if stored["status"] == "queued":                # two others hold the slots, so it really waits
+        for other in ("busy-1", "busy-2"):
+            repo.put_lecture({"user_id": user_id, "lecture_id": other, "course_id": "c", "status": "processing",
+                              "slide_count": 3, "created_at": now_iso(), "updated_at": now_iso()})
+    repo.update_lecture(user_id, lecture_id, stored)
+    status, renamed = client.patch(f"/lectures/{lecture_id}", {"title": "A better name"})
+    assert status == 200 and renamed["title"] == "A better name" and renamed["status"] == stored["status"]
+    assert renamed["queue_position"] == (1 if stored["status"] == "queued" else None)
+    document = s3.json(keys.lecture_key(user_id, lecture_id))
+    for field, value in stored.items():
+        assert document[field] == value, field      # progress, lease and error message are untouched
+    assert lambda_client.pending == []              # renaming starts nothing
+
+
+def test_a_rename_never_overwrites_progress_saved_at_the_same_moment(lecture, repo, s3):
+    """lecture.json is written with If-Match: if the processing function saved in between, the rename is redone."""
+    client, _, lecture_id = lecture
+    user_id = client.user["user_id"]
+    key = keys.lecture_key(user_id, lecture_id)
+    repo.update_lecture(user_id, lecture_id, {"status": "processing", "slide_count": 10, "processed_slides": 4})
+    conditional_puts = []
+    real_put = s3.put_object
+
+    def recording_put(**kwargs):
+        if kwargs["Key"] == key:
+            conditional_puts.append(kwargs.get("IfMatch"))
+        return real_put(**kwargs)
+
+    def the_processor_saves_a_slide(put_key):
+        assert put_key == key
+        def progress(doc):
+            doc["processed_slides"] = 5
+            doc.setdefault("metrics", {})["input_tokens"] = 1234
+        repo.update_lecture(user_id, lecture_id, mutate=progress)
+
+    s3.put_object = recording_put
+    s3.before_put = the_processor_saves_a_slide
+    status, renamed = client.patch(f"/lectures/{lecture_id}", {"title": "Renamed during processing"})
+    s3.put_object = real_put
+
+    assert status == 200 and renamed["title"] == "Renamed during processing"
+    assert renamed["processed_slides"] == 5 and renamed["metrics"]["input_tokens"] == 1234     # both writes survived
+    document = s3.json(key)
+    assert (document["title"], document["processed_slides"], document["status"]) == \
+        ("Renamed during processing", 5, "processing")
+    # First attempt (lost, 412), the processor's write, then the retry: every one of them conditional.
+    assert len(conditional_puts) == 3 and all(conditional_puts)
+
+
+def test_renaming_a_lecture_that_was_just_deleted_is_a_404(lecture, storage, s3):
+    client, _, lecture_id = lecture
+    user_id = client.user["user_id"]
+
+    def deleted_meanwhile(key):
+        storage.delete_prefix(keys.lecture_prefix(user_id, lecture_id))
+
+    s3.before_put = deleted_meanwhile
+    status, payload = client.patch(f"/lectures/{lecture_id}", {"title": "Too late"})
+    assert status == 404 and error_of(payload) == "not_found"
+    assert s3.keys(keys.lecture_prefix(user_id, lecture_id)) == []                 # and it was not re-created
 
 
 # --- deletion ---------------------------------------------------------------------------

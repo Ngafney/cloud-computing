@@ -1,16 +1,25 @@
-import { Layers, Sparkles } from 'lucide-react'
+import { Clock, Layers, Sparkles } from 'lucide-react'
+import { Link } from 'react-router-dom'
 import { errorMessage } from '@/api/errors'
 import { useFlashcards, useGenerateFlashcards } from '@/api/studyQueries'
 import type { Lecture } from '@/api/types'
-import { Button } from '@/components/ui/button'
+import { LectureStatusDetail } from '@/components/lecture/LectureStatus'
+import { Button, buttonClasses } from '@/components/ui/button'
 import { Callout, Card, EmptyState, Progress, Skeleton } from '@/components/ui/primitives'
+import { lecturePath } from '@/lib/routes'
 import { FlashcardDeck } from './flashcards/FlashcardDeck'
 
-/** Lecture tab: flashcards for a finished lecture (SPEC 2.5). Loaded on demand: it renders Markdown and maths. */
+/**
+ * Lecture tab: flashcards (SPEC 2.5). Loaded on demand: it renders Markdown and maths.
+ *
+ * The cards can be asked for before the lecture has finished processing. They
+ * are then "queued" and written automatically the moment the lecture is ready.
+ */
 export default function FlashcardsTab({ lecture }: { lecture: Lecture }) {
   const flashcards = useFlashcards(lecture.lecture_id)
   const generate = useGenerateFlashcards(lecture.lecture_id)
   const data = flashcards.data
+  const lectureReady = lecture.status === 'completed'
 
   if (flashcards.isLoading) {
     return (
@@ -43,6 +52,25 @@ export default function FlashcardsTab({ lecture }: { lecture: Lecture }) {
       {errorMessage(generate.error)}
     </Callout>
   ) : null
+
+  if (data.status === 'queued') {
+    return (
+      <Card className="mx-auto max-w-lg p-6 text-center" role="status">
+        <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-accent-soft text-accent">
+          <Clock className="h-5 w-5" aria-hidden="true" />
+        </div>
+        <p className="mt-4 text-[15px] font-semibold text-foreground">Your flashcards are in line</p>
+        <p className="mt-1 text-sm text-muted-foreground">
+          They will be written automatically as soon as this lecture has finished processing. There is nothing
+          you need to do, and this page updates by itself.
+        </p>
+        <LectureStatusDetail lecture={lecture} className="mx-auto mt-5 max-w-xs text-left" />
+        <Link to={lecturePath(lecture.lecture_id)} className={buttonClasses('secondary', 'sm', 'mt-5')}>
+          Read the slides in the meantime
+        </Link>
+      </Card>
+    )
+  }
 
   if (data.status === 'generating') {
     return (
@@ -85,8 +113,12 @@ export default function FlashcardsTab({ lecture }: { lecture: Lecture }) {
       <>
         <EmptyState
           icon={Layers}
-          title="No flashcards for this lecture yet"
-          description="Make a deck of about 15 to 30 cards from this lecture. They test understanding as well as definitions, and every card links back to its slide."
+          title={lectureReady ? 'No flashcards for this lecture yet' : 'Flashcards for this lecture'}
+          description={
+            lectureReady
+              ? 'Make a deck of about 15 to 30 cards from this lecture. They test understanding as well as definitions, and every card links back to its slide.'
+              : 'This lecture isn’t ready yet. You can ask for its flashcards now: writing them will start automatically when the lecture finishes processing.'
+          }
           action={
             <Button loading={generate.isPending} onClick={() => generate.mutate()}>
               {!generate.isPending && <Sparkles className="h-4 w-4" aria-hidden="true" />}

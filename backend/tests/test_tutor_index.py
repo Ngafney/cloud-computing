@@ -295,7 +295,8 @@ def test_a_failing_index_build_never_fails_the_lecture(pipeline, course, s3, sto
     storage.put_json = broken_put
     lecture_id = pipeline.process(client, course_id, make_pdf(["text", "text"]))["lecture_id"]
     assert client.get(f"/lectures/{lecture_id}/status")[1] == {
-        "status": "completed", "slide_count": 2, "processed_slides": 2, "error_message": None}
+        "status": "completed", "slide_count": 2, "processed_slides": 2, "error_message": None,
+        "queue_position": None}
     assert client.get(f"/lectures/{lecture_id}/study-guide")[0] == 200
     record = pipeline.processor.repo.get_lecture(user_id, lecture_id)
     assert record["tutor_index_status"] == "failed" and record["tutor_index"]["reason"] == "RuntimeError"

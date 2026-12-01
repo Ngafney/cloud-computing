@@ -32,6 +32,7 @@ type ProcessingMode = "text" | "multimodal" | "hybrid";
 type Lecture = {
   lecture_id: string; course_id: string; title: string; original_filename: string;
   status: LectureStatus; processing_mode: ProcessingMode;
+  queue_position: number | null;   // while status = "queued": 1 = next to be processed. null otherwise
   slide_count: number | null;      // known after processing starts
   processed_slides: number;        // 0..slide_count
   error_message: string | null;    // set when status = "failed"
@@ -93,10 +94,11 @@ Before any AI call the backend looks at the whole deck once and gives every slid
 | POST | `/courses` | `{ name, description? }` | `Course` (201) |
 | PATCH | `/courses/{course_id}` | `{ name?, description? }` | `Course` |
 | DELETE | `/courses/{course_id}` | – | 204. Also deletes all its lectures and their files |
-| GET | `/courses/{course_id}/lectures` | – | `{ lectures: Lecture[] }` (newest first) |
+| GET | `/courses/{course_id}/lectures` | – | `{ lectures: Lecture[] }`, alphabetical by title (see "Lecture order") |
 | POST | `/lectures/upload` | `{ course_id, title, filename, file_size, processing_mode? }` | `{ lecture: Lecture, upload: { url, fields } }` (201) |
 | GET | `/lectures/{lecture_id}` | – | `Lecture` |
-| GET | `/lectures/{lecture_id}/status` | – | `{ status, slide_count, processed_slides, error_message }` |
+| PATCH | `/lectures/{lecture_id}` | `{ title }` | `Lecture`: renames it (see "Renaming a lecture") |
+| GET | `/lectures/{lecture_id}/status` | – | `{ status, slide_count, processed_slides, error_message, queue_position }` |
 | GET | `/lectures/{lecture_id}/pdf` | – | `{ url }`: presigned GET for the original PDF (5 min) |
 | GET | `/lectures/{lecture_id}/slides` | – | `{ slides: Slide[] }`: the slides processed so far, sorted |
 | GET | `/lectures/{lecture_id}/slides/{n}` | – | `Slide` (404 if not processed yet) |
@@ -107,10 +109,37 @@ Before any AI call the backend looks at the whole deck once and gives every slid
 | GET | `/metrics.csv` | – | the same data as `text/csv`. If the tutor has been used, a second table (`tutor_day,questions,...`) follows after a blank line |
 
 ### Upload flow
-1. `POST /lectures/upload`. The server rejects files over 25 MB (413), non-`.pdf` filenames (400), and more than 20 lectures per user (429).
+1. `POST /lectures/upload`. The server rejects files over 25 MB (413), non-`.pdf` filenames (400), and more than 60 lectures per user (429 `lecture_limit_reached`). It **never refuses an upload because other lectures are still being processed**: any number of lectures can be uploaded one after another (a whole course's chapters at once).
 2. The browser sends the file to `upload.url` as `multipart/form-data`: every entry of `upload.fields` first, then `file` last. S3 enforces the size limit and `Content-Type: application/pdf`.
-3. The S3 upload event starts processing automatically. The client polls `GET /lectures/{id}/status` every 3 s until the status is `completed` or `failed`.
+3. The S3 upload event starts processing automatically, or puts the lecture in line (next section). The client polls `GET /lectures/{id}/status` every 3 s until the status is `completed` or `failed`.
 4. While the status is `processing`, `GET /lectures/{id}/slides` already returns the slides that are done.
+
+### Processing queue
+At most **2 lectures per user** are processed at the same time (`MAX_ACTIVE_LECTURES_PER_USER`). This bounds cost and Lambda concurrency. Everything else waits in line:
+
+| `status` | Meaning | `queue_position` |
+|---|---|---|
+| `awaiting_upload` | the upload link was handed out, the PDF is not in S3 yet. It does not hold a slot and is not in line | `null` |
+| `queued` | the PDF is in S3 and the lecture waits for a slot | `1` = next, `2`, `3`, ... |
+| `processing`, `generating_study_guide` | it has one of the two slots | `null` |
+| `completed`, `failed` | done; its slot went to the lecture that waited longest | `null` |
+
+- The line is per user and **oldest upload first** (`created_at`), across all of the user's courses. Users never wait for each other.
+- A waiting lecture starts by itself when a lecture ahead of it completes, fails or is deleted. The client only has to keep polling, as it does for a lecture that is being processed.
+- `queue_position` is in every `Lecture` and in the status answer. A course page should refresh `GET /courses/{id}/lectures` every few seconds while one of its lectures is `queued`: one request updates every row's place in line.
+- Waiting is never an error and has no time limit. The "stuck for 75 minutes" check (a lecture is then reported as `failed`) only counts from the moment a lecture got its slot.
+- The removed error code `processing_limit_reached` (429) is no longer sent.
+
+### Lecture order
+`GET /courses/{id}/lectures` returns a course's lectures **in alphabetical order of their titles**, the way a person would sort them: case and accents do not matter, and numbers count as numbers, so "CH 2" comes before "CH 10" and "Lecture 9" before "Lecture 10". Lectures with the same title are ordered by `created_at`, oldest first. The frontend sorts the same way (`localeCompare` with `numeric: true, sensitivity: "base"`), so a renamed or newly uploaded lecture lands in the right place at once. The order in which lectures are *processed* is not affected: that stays oldest upload first.
+
+### Renaming a lecture
+`PATCH /lectures/{lecture_id}` with `{ "title": "CH 4: Markov chains" }` returns the updated `Lecture`.
+
+- The title is trimmed and runs of whitespace become one space. It must then be 1 to 200 characters: otherwise 400 `validation_error`. Other fields in the body are ignored.
+- It works in every status, also while the lecture waits in line or is being processed, and changes nothing but `title` and `updated_at`.
+- Someone else's lecture, or one that does not exist: 404 `not_found`.
+- The record is written with an S3 conditional write (`If-Match`) and retried if it changed in between, so a rename never overwrites progress that the processing function saves at the same moment.
 
 ### AI tutor
 
@@ -190,7 +219,7 @@ Errors of `POST /chat`:
 | 400 | `invalid_file_type`, `invalid_json` |
 | 404 | `slide_not_ready`, `study_guide_not_ready`, `pdf_not_uploaded` |
 | 405 | `method_not_allowed` |
-| 429 | `processing_limit_reached` (more than 2 lectures processing at once), `course_limit_reached` (30 courses) |
+| 429 | `lecture_limit_reached` (60 lectures per user), `course_limit_reached` (30 courses) |
 | 503 | `try_again` |
 
 ## Flashcards
@@ -206,7 +235,8 @@ type Flashcard = {
 };
 
 type Flashcards = {
-  status: "ready" | "generating" | "not_generated" | "failed";
+  status: "ready" | "queued" | "generating" | "not_generated" | "failed";
+                                   // "queued": asked for before the lecture finished processing (see below)
   cards: Flashcard[];              // [] unless status = "ready"
   generated_at: string | null;
   model_id: string;                // "" until ready
@@ -218,12 +248,13 @@ type Flashcards = {
 | Method | Path | Body | Returns |
 |---|---|---|---|
 | GET | `/lectures/{lecture_id}/flashcards` | – | `Flashcards` |
-| POST | `/lectures/{lecture_id}/flashcards` | – (no body) | `Flashcards`. **202** with `status: "generating"` when generation was started or is already running; **200** when the cards already exist. Safe to call again |
+| POST | `/lectures/{lecture_id}/flashcards` | – (no body) | `Flashcards`. **202** with `status: "generating"` when generation was started or is already running, or with `status: "queued"` when the lecture has not finished processing yet; **200** when the cards already exist. Safe to call again |
 | PUT | `/lectures/{lecture_id}/flashcards/progress` | `{ card_id, state: "known" \| "review" \| null }` | `{ progress }`: the whole updated map. `null` clears the mark |
 
-- While `status` is `generating`, poll `GET .../flashcards` every 3 s. A generation that has not finished after 20 minutes is reported as `failed`, and `POST` starts it again.
+- While `status` is `generating` or `queued`, poll `GET .../flashcards` every 3 s. A generation that has not finished after 20 minutes is reported as `failed`, and `POST` starts it again.
+- **Asking early.** `POST` for a lecture that is still `queued`, `processing` or `generating_study_guide` is accepted: the request is recorded and the answer has `status: "queued"`. The cards are written by themselves as soon as the lecture is `completed` (the status then goes `generating` → `ready`). Waiting has no time limit. If the lecture fails instead, the status goes back to `not_generated`. New lectures get their cards at the end of processing anyway, so asking early mainly matters when that is switched off.
 - A failure to write the cards never fails the lecture: the lecture stays `completed` and only `status: "failed"` is recorded here.
-- Errors: 409 `lecture_not_ready` (POST before the lecture is `completed`), 404 `flashcards_not_ready` and 404 `card_not_found` (PUT), 400 `validation_error`.
+- Errors: 409 `lecture_not_ready` (POST for a lecture that is `failed`, or whose PDF never arrived: `awaiting_upload`), 404 `flashcards_not_ready` and 404 `card_not_found` (PUT), 400 `validation_error`.
 
 ## Practice quiz
 
@@ -236,7 +267,7 @@ type Answer = number | boolean | string;   // choice index (0-based) | true/fals
 
 type QuizSummary = {
   quiz_id: string;
-  status: "generating" | "ready" | "failed";
+  status: "queued" | "generating" | "ready" | "failed";   // "queued": waits for the lecture to finish processing
   difficulty: Difficulty;
   count: number;                   // questions in the quiz (the number asked for until it is ready)
   types: QuestionType[];
@@ -289,7 +320,7 @@ type QuizResult = {
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
-| POST | `/lectures/{lecture_id}/quizzes` | `{ difficulty, count, types? }`: `count` is 5..20; `types` defaults to all five (defaults: `"medium"`, `10`) | `{ quiz_id, status: "generating" }` (**202**) |
+| POST | `/lectures/{lecture_id}/quizzes` | `{ difficulty, count, types? }`: `count` is 5..20; `types` defaults to all five (defaults: `"medium"`, `10`) | `{ quiz_id, status }` (**202**). `status` is `"generating"`, or `"queued"` when the lecture has not finished processing yet |
 | GET | `/lectures/{lecture_id}/quizzes` | – | `{ quizzes: QuizSummary[] }` (newest first) |
 | GET | `/lectures/{lecture_id}/quizzes/{quiz_id}` | – | `Quiz` |
 | POST | `/lectures/{lecture_id}/quizzes/{quiz_id}/submit` | `{ answers: { [question_id]: Answer \| null } }` | `QuizResult`. Stores a new attempt (a quiz can be retaken) |
@@ -308,10 +339,16 @@ Grading is deterministic and done by the server, with no AI call:
 - Multiple-choice questions need 3–6 distinct choices and exactly one correct one; "all of the above"-style choices are rejected, and the choices are shuffled.
 - A quiz can therefore end up with fewer questions than asked for; `count` then shows the real number. If fewer than 3 usable questions can be written, the quiz is `failed`.
 
+### Asking for quizzes early, and several at once
+- **Several quizzes can be requested one after another**, also while an earlier one is still being written. Each request is its own quiz with its own background job; there is no "one at a time" rule. Each appears in `GET .../quizzes`.
+- **Asking early.** `POST` for a lecture that is still `queued`, `processing` or `generating_study_guide` is accepted: the quiz is stored with `status: "queued"` and its questions are written by themselves as soon as the lecture is `completed` (`queued` → `generating` → `ready`). Poll the list or the quiz every 3 s while a quiz is `queued` or `generating`.
+- A queued quiz counts towards the daily limit when it is requested. It cannot be submitted (409 `quiz_not_ready`). Waiting has no time limit: the 20-minute "stuck" check starts when writing starts.
+- If the lecture fails, its queued quizzes are shown as `failed` with an `error_message` saying so.
+
 ### Limits and errors
 - At most **10 new quizzes per user per day** (UTC): 429 `quiz_limit_reached`. Retaking a quiz is not limited. The 20 most recent attempts of a quiz are kept.
-- 409 `lecture_not_ready` (lecture not `completed`), 409 `quiz_not_ready` (submit while `generating` or `failed`), 409 `quiz_not_submitted` (PATCH before any submit), 404 `quiz_not_found`, 404 `attempt_not_found`, 400 `validation_error`.
-- A quiz that is still `generating` after 20 minutes is reported as `failed`.
+- 409 `lecture_not_ready` (the lecture is `failed`, or its PDF never arrived: `awaiting_upload`), 409 `quiz_not_ready` (submit while `queued`, `generating` or `failed`), 409 `quiz_not_submitted` (PATCH before any submit), 404 `quiz_not_found`, 404 `attempt_not_found`, 400 `validation_error`.
+- A quiz that is still `generating` 20 minutes after writing started is reported as `failed`.
 
 ### Storage (backend only)
 ```
@@ -320,10 +357,11 @@ users/{user_id}/lectures/{lecture_id}/flashcards_progress.json  { progress }
 users/{user_id}/lectures/{lecture_id}/quizzes/{quiz_id}.json    a quiz with its answers and attempts
 db/usage/quizzes/{yyyy-mm-dd}/{user_id}.json                    quizzes requested by a user that day
 ```
-Deleting a lecture (or its course) deletes its cards, progress and quizzes too. The lecture record also holds `flashcards_status` and, under `metrics.study_tools`, the tokens, model calls and estimated cost of flashcard and quiz generation. Those numbers are kept apart from the lecture's processing metrics, so `GET /metrics` still compares processing runs like for like; they do count towards the daily AI budget.
+Deleting a lecture (or its course) deletes its cards, progress and quizzes too. The lecture record also holds `flashcards_status` (`"queued"` while an early request waits), `quizzes_waiting` (a quiz was requested before the lecture was completed) and, under `metrics.study_tools`, the tokens, model calls and estimated cost of flashcard and quiz generation. Those numbers are kept apart from the lecture's processing metrics, so `GET /metrics` still compares processing runs like for like; they do count towards the daily AI budget.
 
 ## Storage layout (backend only)
 Everything lives in **one private S3 bucket**. DynamoDB is blocked in the lab account, so S3 is the database too. Concurrent updates are made safe with S3 conditional writes (`If-Match` / `If-None-Match`).
+The processing queue has no storage of its own: it is the `status`, `created_at`, `queued_at` and `started_at` of the lecture records (how it works: `backend/README.md`, "The processing queue").
 ```
 users/{user_id}/courses/{course_id}.json             a course
 users/{user_id}/lectures/{lecture_id}/lecture.json   lecture record + metrics
@@ -333,6 +371,7 @@ users/{user_id}/lectures/{lecture_id}/analysis.json  slide kinds and builds, mad
 users/{user_id}/lectures/{lecture_id}/study_guide.md
 users/{user_id}/lectures/{lecture_id}/embeddings.json  AI tutor search index: {model_id, dims, items: [{slide_number, title, text_for_retrieval, vector}]}
 users/{user_id}/tutor/usage/{yyyy-mm-dd}.json          AI tutor: questions asked that day and totals (no questions or answers)
+users/{user_id}/queue_kick.json                        processing queue: which waiting lectures the API started itself, and when
 db/users/{email}.json          sign-in profile (password hash)
 db/config/auth_secret.json     token signing secret
 db/loginfail/{email}.json      failed sign-in counter (expires after 1 day)

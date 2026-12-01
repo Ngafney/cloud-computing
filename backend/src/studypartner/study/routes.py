@@ -4,6 +4,10 @@
 ownership checks (`_owned_lecture` answers 404 for other users' lectures) and
 body parsing. Nothing here calls a model: generation requests are recorded and
 handed to the processing function with an asynchronous Lambda invocation.
+
+Flashcards and quizzes can be asked for before the lecture has finished
+processing. The request is then stored with status "queued" (study/store.py)
+and the processing function starts it when the lecture is completed.
 """
 from __future__ import annotations
 
@@ -17,7 +21,7 @@ from ..invoker import LambdaInvoker
 from ..util import is_valid_id, log_event, new_id, now_iso, today_utc
 from . import quiz as quiz_logic
 from .settings import DIFFICULTIES, QUESTION_TYPES, StudySettings
-from .store import CARD_STATES, StudyStore
+from .store import CARD_STATES, LECTURE_ON_ITS_WAY, WAITING, StudyStore
 
 _ID = r"([A-Za-z0-9-]{1,64})"
 
@@ -87,11 +91,20 @@ class StudyRoutes:
             self.invoker = LambdaInvoker(self.cfg.process_function_name, self.cfg.region)
         self.invoker.send(message)
 
-    def _completed_lecture(self, identity: dict, lecture_id: str) -> dict:
+    def _lecture_for_study_tools(self, identity: dict, lecture_id: str) -> dict:
+        """A lecture that is completed, or still on its way there (waiting in line or being processed).
+
+        Study tools can be asked for in both cases. Only a lecture that will
+        never complete by itself is refused: its upload never arrived, or it failed.
+        """
         lecture = self._owned_lecture(identity, lecture_id)
-        if lecture.get("status") != "completed":
-            raise Conflict("This lecture has not finished processing yet.", code="lecture_not_ready")
-        return lecture
+        status = lecture.get("status")
+        if status == "completed" or status in LECTURE_ON_ITS_WAY:
+            return lecture
+        if status == "failed":
+            raise Conflict("This lecture could not be processed, so there is nothing to study from yet.",
+                           code="lecture_not_ready")
+        raise Conflict("The PDF of this lecture has not been uploaded yet.", code="lecture_not_ready")
 
     # --- flashcards ------------------------------------------------------------
     def _flashcards_view(self, lecture: dict) -> dict:
@@ -108,7 +121,11 @@ class StudyRoutes:
                         progress={card: state for card, state in progress.items() if card in known_ids})
             return view
         status = lecture.get("flashcards_status")
-        if status == "generating":
+        if status == WAITING:
+            # Asked for early. It starts by itself when the lecture is completed.
+            if lecture.get("status") in LECTURE_ON_ITS_WAY:
+                view["status"] = WAITING
+        elif status == "generating":
             if self._flashcards_stale(lecture):
                 view.update(status="failed", error_message=FLASHCARDS_STALE_MESSAGE)
             else:
@@ -125,13 +142,33 @@ class StudyRoutes:
         return _json(200, self._flashcards_view(self._owned_lecture(identity, lecture_id)))
 
     def generate_flashcards(self, identity: dict, event: dict, lecture_id: str) -> dict:
-        """Start generating the cards. Idempotent: an existing or running generation is returned as it is."""
-        lecture = self._completed_lecture(identity, lecture_id)
+        """Start generating the cards. Idempotent: an existing or running generation is returned as it is.
+
+        For a lecture that is still waiting or being processed the request is
+        only recorded ("queued"); the cards are written when it is completed.
+        """
+        lecture = self._lecture_for_study_tools(identity, lecture_id)
+        user_id = identity["user_id"]
+        if lecture.get("status") != "completed":
+            seen: dict = {}
+
+            def ask(doc: dict) -> Any:
+                seen["status"] = doc.get("status")
+                if doc.get("status") not in LECTURE_ON_ITS_WAY or doc.get("flashcards_status") == WAITING:
+                    return False
+                doc.update(flashcards_status=WAITING, flashcards_requested_at=now_iso(), flashcards_error=None)
+                return True
+
+            asked = self.repo.update_lecture(user_id, lecture_id, mutate=ask)
+            if seen.get("status") != "completed":
+                view = self._flashcards_view(asked or self._owned_lecture(identity, lecture_id))
+                return _json(202 if view["status"] == WAITING else 200, view)
+            lecture = self._owned_lecture(identity, lecture_id)       # it was completed a moment ago
+
         view = self._flashcards_view(lecture)
         if view["status"] in ("ready", "generating"):
             return _json(202 if view["status"] == "generating" else 200, view)
 
-        user_id = identity["user_id"]
         now, stale_s = self._clock(), self._settings.stale_generation_s
 
         def claim(doc: dict) -> Any:
@@ -189,26 +226,48 @@ class StudyRoutes:
             raise BadRequest("'types' must be a list with one or more of: " + ", ".join(QUESTION_TYPES) + ".")
         return difficulty, count, [kind for kind in QUESTION_TYPES if kind in types]
 
-    def _owned_quiz(self, identity: dict, lecture_id: str, quiz_id: str) -> dict:
-        lecture = self._owned_lecture(identity, lecture_id)
+    def _owned_quiz(self, identity: dict, lecture_id: str, quiz_id: str,
+                    lecture: Optional[dict] = None) -> dict:
+        lecture = lecture or self._owned_lecture(identity, lecture_id)
         quiz = self._store.get_quiz(lecture["user_id"], lecture_id, quiz_id) if is_valid_id(quiz_id) else None
         if quiz is None:
             raise NotFound("Quiz not found.", code="quiz_not_found")
         return quiz
 
-    def _quiz_view(self, quiz: dict) -> dict:
-        return quiz_logic.quiz_view(quiz, self._clock(), self._settings.stale_generation_s)
+    def _start_waiting_quizzes(self, lecture: dict, quizzes: Optional[List[dict]] = None) -> int:
+        """Start quizzes that still wait although their lecture is completed. Never raises.
+
+        Normally the processing function does this when it completes the
+        lecture. This is the safety net for the rare case that it could not.
+        """
+        try:
+            return self._store.start_waiting_quizzes(lecture["user_id"], lecture["lecture_id"],
+                                                     self._start_job, quizzes)
+        except Exception as exc:
+            log_event("study_job_not_started", lecture_id=lecture.get("lecture_id"), stage="waiting_quizzes",
+                      error=type(exc).__name__)
+            return 0
 
     def list_quizzes(self, identity: dict, event: dict, lecture_id: str) -> dict:
         lecture = self._owned_lecture(identity, lecture_id)
         quizzes = self._store.list_quizzes(lecture["user_id"], lecture_id)
+        if lecture.get("status") == "completed" and any(quiz.get("status") == WAITING for quiz in quizzes):
+            if self._start_waiting_quizzes(lecture, quizzes):
+                quizzes = self._store.list_quizzes(lecture["user_id"], lecture_id)
         quizzes.sort(key=lambda quiz: quiz.get("created_at") or "", reverse=True)
         now, stale_s = self._clock(), self._settings.stale_generation_s
-        return _json(200, {"quizzes": [quiz_logic.quiz_summary(quiz, now, stale_s) for quiz in quizzes]})
+        return _json(200, {"quizzes": [quiz_logic.quiz_summary(quiz, now, stale_s, lecture.get("status"))
+                                       for quiz in quizzes]})
 
     def create_quiz(self, identity: dict, event: dict, lecture_id: str) -> dict:
+        """Ask for a new quiz. Several can be asked for one after another: each is its own job.
+
+        If the lecture has not finished processing, the quiz is stored as
+        "queued" and written as soon as the lecture is completed.
+        """
         difficulty, count, types = self._quiz_request(self._body(event))
-        self._completed_lecture(identity, lecture_id)
+        lecture = self._lecture_for_study_tools(identity, lecture_id)
+        waiting = lecture.get("status") != "completed"
         user_id = identity["user_id"]
         limit = self._settings.max_quizzes_per_day
         if not self._store.count_quiz_request(user_id, today_utc(), limit):
@@ -216,12 +275,15 @@ class StudyRoutes:
                 f"You have reached today's limit of {limit} new quizzes. You can still retake your "
                 "earlier quizzes, and the limit resets tomorrow.", code="quiz_limit_reached")
         quiz = {
-            "user_id": user_id, "lecture_id": lecture_id, "quiz_id": new_id(), "status": "generating",
+            "user_id": user_id, "lecture_id": lecture_id, "quiz_id": new_id(),
+            "status": WAITING if waiting else "generating",
             "difficulty": difficulty, "count": count, "requested_count": count, "types": types,
             "created_at": now_iso(), "generated_at": None, "model_id": "", "error_message": None,
             "questions": [], "attempts": [], "attempts_failed": 0, "job_lease": None,
         }
         self._store.create_quiz(quiz)
+        if waiting:
+            return _json(202, {"quiz_id": quiz["quiz_id"], "status": self._quiz_waits(lecture, quiz)})
         try:
             self._start_job({"type": "quiz", "user_id": user_id, "lecture_id": lecture_id,
                              "quiz_id": quiz["quiz_id"]})
@@ -235,8 +297,36 @@ class StudyRoutes:
             raise TransientError("the quiz job could not be started") from exc
         return _json(202, {"quiz_id": quiz["quiz_id"], "status": "generating"})
 
+    def _quiz_waits(self, lecture: dict, quiz: dict) -> str:
+        """Note on the lecture record that a quiz waits for it. Returns the quiz's status afterwards.
+
+        The processing function reads that note in the write that completes the
+        lecture. If the lecture was completed in the meantime, nobody would
+        start the quiz, so it is started here.
+        """
+        user_id, lecture_id = lecture["user_id"], lecture["lecture_id"]
+        seen: dict = {}
+
+        def note(doc: dict) -> Any:
+            seen["status"] = doc.get("status")
+            if doc.get("status") not in LECTURE_ON_ITS_WAY or doc.get("quizzes_waiting"):
+                return False
+            doc["quizzes_waiting"] = True
+            return True
+
+        self.repo.update_lecture(user_id, lecture_id, mutate=note)
+        if seen.get("status") == "completed" and self._start_waiting_quizzes(lecture, [quiz]):
+            return "generating"
+        return WAITING
+
     def get_quiz(self, identity: dict, event: dict, lecture_id: str, quiz_id: str) -> dict:
-        return _json(200, self._quiz_view(self._owned_quiz(identity, lecture_id, quiz_id)))
+        lecture = self._owned_lecture(identity, lecture_id)
+        quiz = self._owned_quiz(identity, lecture_id, quiz_id, lecture)
+        if quiz.get("status") == WAITING and lecture.get("status") == "completed" \
+                and self._start_waiting_quizzes(lecture, [quiz]):
+            quiz = self._owned_quiz(identity, lecture_id, quiz_id, lecture)
+        return _json(200, quiz_logic.quiz_view(quiz, self._clock(), self._settings.stale_generation_s,
+                                               lecture.get("status")))
 
     def submit_quiz(self, identity: dict, event: dict, lecture_id: str, quiz_id: str) -> dict:
         """Grade one attempt and store it. The answers and explanations are revealed from now on."""
@@ -290,6 +380,6 @@ class StudyRoutes:
     def _require_ready(self, quiz: dict) -> None:
         status = quiz_logic.status_of(quiz, self._clock(), self._settings.stale_generation_s)
         if status != "ready":
-            raise Conflict("This quiz is not ready yet." if status == "generating"
+            raise Conflict("This quiz is not ready yet." if status in ("generating", WAITING)
                            else "This quiz could not be generated. Please create a new one.",
                            code="quiz_not_ready")

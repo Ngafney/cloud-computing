@@ -13,7 +13,6 @@ import io
 import json
 import re
 import time
-from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import storage as keys
@@ -21,14 +20,15 @@ from ..auth import AuthService
 from ..config import PROCESSING_MODES, Config
 from ..errors import (ApiError, BadRequest, LimitReached, MethodNotAllowed, NotFound, TooLarge,
                       TransientError)
+from ..lecture_queue import WAITING_STATUS, LectureQueue, QueueView
 from ..repo import S3Repo, empty_metrics
 from ..storage import S3Storage
 from ..tutor.usage import TUTOR_METRIC_COLUMNS, TutorUsage
 from ..study.routes import STUDY_ROUTES, StudyRoutes
-from ..util import error_code, is_valid_id, log_event, new_id, now_iso, where_it_failed
+from ..util import (error_code, is_valid_id, log_event, natural_key, new_id, now_iso, seconds_since,
+                    where_it_failed)
 from ..validation import with_slide_defaults
 
-ACTIVE_STATUSES = ("queued", "processing", "generating_study_guide")
 STALE_MESSAGE = (
     "Processing stopped unexpectedly and did not finish. Please delete this lecture and upload it again."
 )
@@ -52,6 +52,7 @@ _ROUTES: List[Tuple[str, "re.Pattern[str]", str, bool]] = [
     ("GET", re.compile(rf"^/courses/{_ID}/lectures$"), "list_course_lectures", True),
     ("POST", re.compile(r"^/lectures/upload$"), "create_upload", True),
     ("GET", re.compile(rf"^/lectures/{_ID}$"), "get_lecture", True),
+    ("PATCH", re.compile(rf"^/lectures/{_ID}$"), "rename_lecture", True),
     ("DELETE", re.compile(rf"^/lectures/{_ID}$"), "delete_lecture", True),
     ("GET", re.compile(rf"^/lectures/{_ID}/status$"), "get_status", True),
     ("GET", re.compile(rf"^/lectures/{_ID}/pdf$"), "get_pdf_url", True),
@@ -105,13 +106,15 @@ def metrics_view(metrics: Optional[dict]) -> dict:
     }
 
 
-def lecture_view(lecture: dict) -> dict:
+def lecture_view(lecture: dict, queue_position: Optional[int] = None) -> dict:
+    """`queue_position`: 1 = next to be processed. None unless the lecture is waiting in line."""
     return {
         "lecture_id": lecture["lecture_id"],
         "course_id": lecture["course_id"],
         "title": lecture.get("title") or "",
         "original_filename": lecture.get("original_filename") or "",
         "status": lecture.get("status"),
+        "queue_position": queue_position if lecture.get("status") == WAITING_STATUS else None,
         "processing_mode": lecture.get("processing_mode"),
         "slide_count": lecture.get("slide_count"),
         "processed_slides": int(lecture.get("processed_slides") or 0),
@@ -170,16 +173,6 @@ def _clean_text(value: Any, field: str, max_length: int, required: bool) -> str:
     return text
 
 
-def _seconds_since(iso_time: Optional[str], now: float) -> float:
-    try:
-        moment = datetime.fromisoformat(str(iso_time).replace("Z", "+00:00"))
-    except ValueError:
-        return float("inf")
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return now - moment.timestamp()
-
-
 class Api(StudyRoutes):
     def __init__(self, cfg: Config, storage: S3Storage, repo: S3Repo, auth: AuthService,
                  clock: Callable[[], float] = time.time, tutor: Any = None):
@@ -188,6 +181,7 @@ class Api(StudyRoutes):
         self.repo = repo
         self.auth = auth
         self._clock = clock
+        self.queue = LectureQueue(cfg, repo, clock)     # who is being processed, who waits in line
         self.tutor = tutor      # the AI tutor (tutor/service.py); built on first use when not given
 
     # --- entry point ---------------------------------------------------------
@@ -251,8 +245,8 @@ class Api(StudyRoutes):
 
     # --- lecture loading: ownership, upload detection, stuck detection ------
     def _is_stale(self, lecture: dict) -> bool:
-        return (lecture.get("status") in ACTIVE_STATUSES
-                and _seconds_since(lecture.get("updated_at"), self._clock()) > self.cfg.stale_processing_s)
+        """Processing began but has made no progress for too long. Waiting in line is never "stuck"."""
+        return self.queue.is_stale(lecture)
 
     def _refresh(self, lecture: dict, check_upload: bool = False) -> dict:
         """Bring a lecture's status up to date before showing it."""
@@ -262,7 +256,8 @@ class Api(StudyRoutes):
             if not self.storage.exists(keys.pdf_key(user_id, lecture_id)):
                 return lecture
             # The file has arrived; the processor will pick it up from here.
-            saved = self.repo.update_lecture(user_id, lecture_id, {"status": "queued"},
+            saved = self.repo.update_lecture(user_id, lecture_id,
+                                             {"status": WAITING_STATUS, "queued_at": now_iso()},
                                              expected_status=("awaiting_upload",))
         elif self._is_stale(lecture):
             # There is no dead-letter queue, so a lecture whose processing died
@@ -291,6 +286,108 @@ class Api(StudyRoutes):
             raise NotFound("Course not found.")
         return course
 
+    # --- the processing queue (lecture_queue.py) -------------------------------
+    def _with_queue(self, user_id: str, lectures: Optional[List[dict]] = None) -> Tuple[List[dict], QueueView]:
+        """The user's lectures and who waits in line, after starting every lecture that can start.
+
+        Pass `lectures` if they were read already. A problem with the queue is
+        logged and never breaks the request that happened to notice it.
+        """
+        if lectures is None:
+            lectures = self.repo.list_lectures(user_id)
+        view = self.queue.view(user_id, lectures)
+        try:
+            started = self._start_waiting(user_id, view)
+        except Exception as exc:
+            log_event("queue_error", stage="api", error=type(exc).__name__, aws_code=error_code(exc),
+                      where=where_it_failed(exc))
+            started = []
+        if started:
+            fresh = {lecture["lecture_id"]: lecture for lecture in started}
+            lectures = [fresh.get(lecture.get("lecture_id"), lecture) for lecture in lectures]
+            view = self.queue.view(user_id, lectures)
+        return lectures, view
+
+    def _start_waiting(self, user_id: str, view: QueueView) -> List[dict]:
+        """The safety net of the queue. Returns the lectures it moved from `queued` to `processing`.
+
+        Normally the processing function starts a waiting lecture itself: when
+        its PDF arrives, or when another lecture finishes. That can fail to
+        happen: an invocation gets lost, or the finished lecture's chain of
+        invocations has no room left for a whole lecture (Lambda stops a chain
+        at about 16). So whenever the API sees a free slot and a lecture that
+        waits, it takes the slot (one conditional write) and sends the "start"
+        message. A request from the browser begins a new chain.
+
+        To stay cheap and calm: a fresh upload is left to its own S3 event for
+        a few seconds, and the same lecture is started at most once a minute
+        (a small marker file per user).
+        """
+        now = self._clock()
+        grace_s, interval_s = self.cfg.queue_kick_grace_s, self.cfg.queue_kick_interval_s
+
+        def waited_long_enough(lecture: dict) -> bool:
+            # `upload_seen`: the processing function has handled the upload event and put the
+            # lecture in line itself. Until then the event is probably still on its way.
+            return bool(lecture.get("upload_seen")) or seconds_since(lecture.get("queued_at"), now) >= grace_s
+
+        head = view.waiting[0] if view.waiting and view.free_slots else None
+        if head is not None and not waited_long_enough(head):
+            head = None
+        restarts = self.queue.never_started(view)
+        if head is None and not restarts:
+            return []                                   # the usual case: nothing to do, nothing read
+
+        recent = self.repo.recent_queue_kicks(user_id, now, interval_s)
+        started: List[dict] = []
+        tried: List[str] = []
+        if head is not None:
+            claimed = self.queue.claim_waiting(
+                user_id, view,
+                eligible=lambda lecture: lecture["lecture_id"] not in recent and waited_long_enough(lecture))
+            for lecture in claimed:
+                tried.append(lecture["lecture_id"])
+                if self._send_start(lecture, "lecture_dequeued"):
+                    started.append(lecture)
+                else:
+                    self.queue.release(lecture)         # back in line; tried again after the interval
+        for lecture in restarts:                        # has a slot, but its first step never ran
+            if lecture["lecture_id"] not in recent:
+                tried.append(lecture["lecture_id"])
+                self._send_start(lecture, "lecture_restarted")
+        if tried:
+            self.repo.record_queue_kicks(user_id, tried, now, interval_s)
+        return started
+
+    def _send_start(self, lecture: dict, event: str) -> bool:
+        try:
+            self._start_job({"type": "start", "user_id": lecture["user_id"],
+                             "lecture_id": lecture["lecture_id"], "hops": 1})
+        except Exception as exc:
+            log_event("queue_start_not_sent", stage="api", lecture_id=lecture["lecture_id"],
+                      error=type(exc).__name__, aws_code=error_code(exc))
+            return False
+        log_event(event, stage="api", lecture_id=lecture["lecture_id"])
+        return True
+
+    def _slot_freed(self, user_id: str) -> None:
+        """A lecture was deleted: if it was being processed, the next one in line can start. Never raises."""
+        try:
+            self._with_queue(user_id)
+        except Exception as exc:
+            log_event("queue_error", stage="api", error=type(exc).__name__, aws_code=error_code(exc),
+                      where=where_it_failed(exc))
+
+    def _lecture_response(self, identity: dict, lecture: dict) -> dict:
+        """The `Lecture` shape of docs/API.md, with the place in line of a lecture that waits."""
+        position = None
+        if lecture.get("status") == WAITING_STATUS:
+            lectures, view = self._with_queue(identity["user_id"])
+            lecture = next((other for other in lectures if other.get("lecture_id") == lecture["lecture_id"]),
+                           lecture)
+            position = view.position(lecture["lecture_id"])
+        return lecture_view(lecture, position)
+
     # --- auth ----------------------------------------------------------------
     def login(self, identity: dict, event: dict) -> dict:
         body = self._body(event)
@@ -303,7 +400,9 @@ class Api(StudyRoutes):
     def list_courses(self, identity: dict, event: dict) -> dict:
         user_id = identity["user_id"]
         counts: Dict[str, int] = {}
-        for lecture in self.repo.list_lectures(user_id):
+        lectures = self.repo.list_lectures(user_id)
+        self._with_queue(user_id, lectures)     # the lectures are in hand: start a waiting one if a slot is free
+        for lecture in lectures:
             counts[lecture.get("course_id")] = counts.get(lecture.get("course_id"), 0) + 1
         courses = sorted(self.repo.list_courses(user_id), key=lambda c: c.get("created_at") or "", reverse=True)
         return _json(200, {"courses": [course_view(c, counts.get(c["course_id"], 0)) for c in courses]})
@@ -346,14 +445,22 @@ class Api(StudyRoutes):
             if lecture.get("course_id") == course_id:
                 self.storage.delete_prefix(keys.lecture_prefix(user_id, lecture["lecture_id"]))
         self.repo.delete_course(user_id, course_id)
+        self._slot_freed(user_id)
         return _no_content()
 
     def list_course_lectures(self, identity: dict, event: dict, course_id: str) -> dict:
+        """A course's lectures in alphabetical order, numbers counted as numbers ("CH 2" before "CH 10")."""
         self._owned_course(identity, course_id)
-        lectures = [self._refresh(l) for l in self.repo.list_lectures(identity["user_id"])
-                    if l.get("course_id") == course_id]
-        lectures.sort(key=lambda l: l.get("created_at") or "", reverse=True)
-        return _json(200, {"lectures": [lecture_view(l) for l in lectures]})
+        user_id = identity["user_id"]
+        # The queue is per user, not per course: the place in line needs every lecture.
+        lectures = [self._refresh(l) if l.get("course_id") == course_id else l
+                    for l in self.repo.list_lectures(user_id)]
+        lectures, view = self._with_queue(user_id, lectures)
+        positions = view.positions()
+        in_course = [l for l in lectures if l.get("course_id") == course_id]
+        in_course.sort(key=lambda l: (natural_key(l.get("title")), l.get("created_at") or "",
+                                      l.get("lecture_id") or ""))
+        return _json(200, {"lectures": [lecture_view(l, positions.get(l["lecture_id"])) for l in in_course]})
 
     # --- lectures ------------------------------------------------------------
     def create_upload(self, identity: dict, event: dict) -> dict:
@@ -387,11 +494,8 @@ class Api(StudyRoutes):
             raise LimitReached(
                 f"You have reached the limit of {self.cfg.max_lectures_per_user} lectures. "
                 "Delete a lecture to upload a new one.", code="lecture_limit_reached")
-        if sum(1 for l in lectures if self._counts_as_active(l)) >= self.cfg.max_active_lectures_per_user:
-            raise LimitReached(
-                f"You already have {self.cfg.max_active_lectures_per_user} lectures uploading or being "
-                "processed. Wait for one to finish (or delete it), then try again.",
-                code="processing_limit_reached")
+        # No limit on how many may be uploaded at once: lectures that find no free processing
+        # slot wait in line (status "queued") and start by themselves (lecture_queue.py).
 
         now = now_iso()
         lecture = {
@@ -399,7 +503,7 @@ class Api(StudyRoutes):
             "title": title, "original_filename": filename, "file_size": file_size,
             "status": "awaiting_upload", "processing_mode": mode,
             "slide_count": None, "processed_slides": 0, "error_message": None,
-            "created_at": now, "updated_at": now, "started_at": None, "completed_at": None,
+            "created_at": now, "updated_at": now, "queued_at": None, "started_at": None, "completed_at": None,
             "file_hash": None, "metrics": empty_metrics(self.cfg.model_label(mode)),
             "attempts": {}, "lease": None, "guide_generated_at": None, "guide_model_id": None,
         }
@@ -408,22 +512,25 @@ class Api(StudyRoutes):
             keys.pdf_key(user_id, lecture["lecture_id"]), self.cfg.max_pdf_bytes, self.cfg.upload_url_expires_s)
         return _json(201, {"lecture": lecture_view(lecture), "upload": upload})
 
-    def _counts_as_active(self, lecture: dict) -> bool:
-        """Is this lecture using (or about to use) a processing slot?"""
-        status = lecture.get("status")
-        if status in ACTIVE_STATUSES:
-            return not self._is_stale(lecture)
-        if status == "awaiting_upload":  # only while its upload link can still be used
-            age = _seconds_since(lecture.get("created_at"), self._clock())
-            return age < self.cfg.upload_url_expires_s + 60
-        return False
-
     def get_lecture(self, identity: dict, event: dict, lecture_id: str) -> dict:
-        return _json(200, lecture_view(self._owned_lecture(identity, lecture_id, check_upload=True)))
+        lecture = self._owned_lecture(identity, lecture_id, check_upload=True)
+        return _json(200, self._lecture_response(identity, lecture))
 
     def get_status(self, identity: dict, event: dict, lecture_id: str) -> dict:
-        view = lecture_view(self._owned_lecture(identity, lecture_id, check_upload=True))
-        return _json(200, {key: view[key] for key in ("status", "slide_count", "processed_slides", "error_message")})
+        view = self._lecture_response(identity, self._owned_lecture(identity, lecture_id, check_upload=True))
+        return _json(200, {key: view[key] for key in (
+            "status", "slide_count", "processed_slides", "error_message", "queue_position")})
+
+    def rename_lecture(self, identity: dict, event: dict, lecture_id: str) -> dict:
+        """Change a lecture's title. Works in every status, also while it is being processed."""
+        title = _clean_text(self._body(event).get("title"), "title", 200, required=True)
+        self._owned_lecture(identity, lecture_id)
+        # A conditional write (retried if the record changed in between): the new title never
+        # overwrites progress that the processing function saves at the same moment.
+        saved = self.repo.update_lecture(identity["user_id"], lecture_id, {"title": title})
+        if saved is None:
+            raise NotFound("Lecture not found.")
+        return _json(200, self._lecture_response(identity, saved))
 
     def get_pdf_url(self, identity: dict, event: dict, lecture_id: str) -> dict:
         lecture = self._owned_lecture(identity, lecture_id, check_upload=True)
@@ -470,6 +577,7 @@ class Api(StudyRoutes):
         self._owned_lecture(identity, lecture_id)
         # lecture.json lives under the same prefix, so this removes the record and every file.
         self.storage.delete_prefix(keys.lecture_prefix(identity["user_id"], lecture_id))
+        self._slot_freed(identity["user_id"])
         return _no_content()
 
     # --- AI tutor ------------------------------------------------------------

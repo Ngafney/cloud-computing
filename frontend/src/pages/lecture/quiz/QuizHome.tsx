@@ -1,4 +1,4 @@
-import { ChevronRight, ListChecks, Loader2, Sparkles } from 'lucide-react'
+import { ChevronRight, Clock, ListChecks, Loader2, Sparkles } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { errorMessage } from '@/api/errors'
 import { useCreateQuiz, useQuizzes } from '@/api/studyQueries'
@@ -29,17 +29,32 @@ type QuizHomeProps = {
   onOpen: (quizId: string) => void
 }
 
-/** The "new quiz" form next to the lecture's earlier quizzes. */
+/**
+ * The "new quiz" form next to the lecture's quizzes.
+ *
+ * Quizzes can be asked for one after another, also while an earlier one is
+ * still being written, and also before the lecture has finished processing:
+ * such a quiz waits in the list and starts by itself when the lecture is ready.
+ */
 export function QuizHome({ lecture, onOpen }: QuizHomeProps) {
   const quizzes = useQuizzes(lecture.lecture_id)
   const create = useCreateQuiz(lecture.lecture_id)
   const [difficulty, setDifficulty] = useState<QuizDifficulty>('medium')
   const [count, setCount] = useState(10)
   const [types, setTypes] = useState<QuestionType[]>(QUESTION_TYPES)
+  const lectureReady = lecture.status === 'completed'
 
   const onSubmit = (event: FormEvent) => {
     event.preventDefault()
-    create.mutate({ difficulty, count, types }, { onSuccess: (created) => onOpen(created.quiz_id) })
+    create.mutate(
+      { difficulty, count, types },
+      {
+        onSuccess: (created) => {
+          // A quiz that has to wait for the lecture just joins the list: there is nothing to open yet.
+          if (created.status !== 'queued') onOpen(created.quiz_id)
+        },
+      },
+    )
   }
 
   return (
@@ -124,10 +139,23 @@ export function QuizHome({ lecture, onOpen }: QuizHomeProps) {
             </div>
           </fieldset>
 
+          {!lectureReady && (
+            <Callout tone="info" title="This lecture isn’t ready yet">
+              You can set up quizzes now. Each one will start automatically when the lecture finishes
+              processing, and you will find it in the list.
+            </Callout>
+          )}
+
           {create.isError && (
             <Callout tone="danger" title="The quiz couldn’t be started">
               {errorMessage(create.error)}
             </Callout>
+          )}
+
+          {create.isSuccess && create.data.status === 'queued' && !create.isPending && (
+            <p role="status" className="text-[13px] font-medium text-success">
+              Added. It will be written when the lecture is ready. You can add another one.
+            </p>
           )}
 
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
@@ -142,7 +170,7 @@ export function QuizHome({ lecture, onOpen }: QuizHomeProps) {
 
       <section aria-labelledby="past-quizzes-heading">
         <SectionTitle className="mb-3">
-          <span id="past-quizzes-heading">Past quizzes</span>
+          <span id="past-quizzes-heading">Your quizzes</span>
         </SectionTitle>
 
         {quizzes.isLoading && (
@@ -212,6 +240,14 @@ export function QuizHome({ lecture, onOpen }: QuizHomeProps) {
 }
 
 function QuizStatusBadge({ quiz }: { quiz: QuizSummary }) {
+  if (quiz.status === 'queued') {
+    return (
+      <Badge>
+        <Clock className="h-3 w-3" aria-hidden="true" />
+        Waiting for the lecture
+      </Badge>
+    )
+  }
   if (quiz.status === 'generating') {
     return (
       <Badge tone="accent">

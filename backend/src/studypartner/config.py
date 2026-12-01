@@ -16,6 +16,10 @@ PROCESSING_MODES = ("text", "multimodal", "hybrid")
 # detection). One lecture = 1 start + N batches + 1 finalize, so we never plan
 # more than this many batch hops and keep the rest as head-room.
 MAX_BATCH_HOPS = 8
+# The longest chain one lecture needs: start + batches + finalize + one follow-up
+# (flashcards). A finished lecture only hands its slot to a waiting lecture inside
+# the same chain when this many hops are still left (see Config.max_chain_hops).
+LECTURE_CHAIN_HOPS = MAX_BATCH_HOPS + 3
 
 
 def _str(env: Mapping[str, str], name: str, default: str) -> str:
@@ -68,9 +72,17 @@ class Config:
     daily_budget_usd: float = 2.0
     max_slides_per_pdf: int = 50
     max_pdf_mb: int = 25
-    max_lectures_per_user: int = 20
+    max_lectures_per_user: int = 60         # a whole course's chapters, for a few courses
     max_courses_per_user: int = 30
-    max_active_lectures_per_user: int = 2   # lectures being processed at the same time
+    max_active_lectures_per_user: int = 2   # lectures being processed at the same time; the rest wait in line
+
+    # --- Processing queue (lecture_queue.py) --------------------------------
+    # There is no queue service (SQS is blocked): a lecture that finds no free
+    # slot waits with status "queued" and is started when another one finishes.
+    max_chain_hops: int = 16                # Lambda stops a chain of self-invocations after about this many
+    queue_kick_grace_s: int = 15            # API safety net: leave a fresh upload to its own S3 event this long
+    queue_kick_interval_s: int = 60         # API safety net: start the same lecture at most this often
+    queue_restart_after_s: int = 300        # a lecture that got a slot but never began is sent again after this
 
     # --- Processing ---------------------------------------------------------
     default_processing_mode: str = "multimodal"
@@ -184,8 +196,12 @@ class Config:
             max_pdf_mb=_int(env, "MAX_PDF_MB", d.max_pdf_mb),
             max_lectures_per_user=_int(env, "MAX_LECTURES_PER_USER", d.max_lectures_per_user),
             max_courses_per_user=_int(env, "MAX_COURSES_PER_USER", d.max_courses_per_user),
-            max_active_lectures_per_user=_int(
-                env, "MAX_ACTIVE_LECTURES_PER_USER", d.max_active_lectures_per_user),
+            max_active_lectures_per_user=max(1, _int(
+                env, "MAX_ACTIVE_LECTURES_PER_USER", d.max_active_lectures_per_user)),
+            max_chain_hops=_int(env, "MAX_CHAIN_HOPS", d.max_chain_hops),
+            queue_kick_grace_s=max(0, _int(env, "QUEUE_KICK_GRACE_S", d.queue_kick_grace_s)),
+            queue_kick_interval_s=max(0, _int(env, "QUEUE_KICK_INTERVAL_S", d.queue_kick_interval_s)),
+            queue_restart_after_s=max(0, _int(env, "QUEUE_RESTART_AFTER_S", d.queue_restart_after_s)),
             default_processing_mode=mode,
             slides_per_batch=max(1, _int(env, "SLIDES_PER_BATCH", d.slides_per_batch)),
             image_max_px=max(256, _int(env, "IMAGE_MAX_PX", d.image_max_px)),

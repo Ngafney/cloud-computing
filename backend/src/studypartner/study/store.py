@@ -11,17 +11,28 @@ lecture record (`flashcards_status`, ...), and study-tool token usage under
 `metrics.study_tools`, apart from the lecture's processing metrics.
 
 Updates are read-modify-write with S3 conditional writes (`S3Repo._update`).
+
+Asking early. A student can ask for flashcards or a quiz while the lecture is
+still waiting in line or being processed. Nothing can be written yet, so the
+request is stored with status "queued" (`flashcards_status` on the lecture
+record, `status` in the quiz document, plus `quizzes_waiting` on the lecture
+record) and started by the processing function the moment the lecture is
+completed.
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from .. import storage as keys
 from ..repo import S3Repo
 from ..storage import PreconditionFailed, S3Storage
-from ..util import now_iso
+from ..util import log_event, now_iso
 
 CARD_STATES = ("known", "review")
+# "Asked for, waits until the lecture has finished processing" (flashcards and quizzes).
+WAITING = "queued"
+# Lecture statuses that still end in "completed" on their own: study tools can be asked for already.
+LECTURE_ON_ITS_WAY = ("queued", "processing", "generating_study_guide")
 
 
 def flashcards_key(user_id: str, lecture_id: str) -> str:
@@ -129,6 +140,47 @@ class StudyStore:
         quiz_keys = [key for key in self.storage.list_keys(quizzes_prefix(user_id, lecture_id))
                      if key.endswith(".json")]
         return [doc for doc in self.storage.get_json_many(quiz_keys) if isinstance(doc, dict)]
+
+    def start_waiting_quizzes(self, user_id: str, lecture_id: str, send: Callable[[dict], Any],
+                              quizzes: Optional[Iterable[dict]] = None) -> int:
+        """Start every quiz of a COMPLETED lecture that was asked for while it was processed.
+
+        `send` hands one job message to the processing function. Each quiz is
+        moved from "queued" to "generating" with a conditional write first, so
+        two callers never start the same quiz twice. Returns how many were started.
+        """
+        started = 0
+        if quizzes is None:
+            quizzes = self.list_quizzes(user_id, lecture_id)
+        for quiz in quizzes:
+            quiz_id = quiz.get("quiz_id")
+            if quiz.get("status") != WAITING or not quiz_id:
+                continue
+
+            def begin(doc: dict) -> Any:
+                if doc.get("status") != WAITING:
+                    return False
+                # The "is it stuck?" clock of a quiz starts now, not when it was asked for.
+                doc.update(status="generating", generation_started_at=now_iso())
+                return True
+
+            if self.update_quiz(user_id, lecture_id, quiz_id, begin) is None:
+                continue                                    # started by someone else, or deleted
+            try:
+                send({"type": "quiz", "user_id": user_id, "lecture_id": lecture_id, "quiz_id": quiz_id})
+                started += 1
+            except Exception as exc:
+                def wait_again(doc: dict) -> Any:
+                    if doc.get("status") != "generating" or doc.get("job_lease"):
+                        return False
+                    doc.update(status=WAITING, generation_started_at=None)
+                    return True
+
+                # Still waiting: the next time the student looks at the quiz, the API starts it.
+                self.update_quiz(user_id, lecture_id, quiz_id, wait_again)
+                log_event("study_job_not_started", lecture_id=lecture_id, quiz_id=quiz_id, stage="quiz",
+                          error=type(exc).__name__)
+        return started
 
     # --- limits and usage --------------------------------------------------------
     def count_quiz_request(self, user_id: str, day: str, limit: int) -> bool:

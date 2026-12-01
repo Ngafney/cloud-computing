@@ -1,6 +1,7 @@
 import {
   BookMarked,
   CircleHelp,
+  Clock,
   CornerUpLeft,
   Eye,
   Layers,
@@ -364,15 +365,28 @@ export function ExplanationPane({
             {error}
           </Callout>
         ) : processing ? (
-          <div className="rounded-xl border border-dashed border-border-strong/60 px-6 py-10 text-center">
-            <Loader2 className="mx-auto h-5 w-5 animate-spin text-muted-foreground" aria-hidden="true" />
-            <p className="mt-3 text-[15px] font-semibold text-foreground">This slide is still being processed</p>
-            <p className="mx-auto mt-1 max-w-sm text-sm text-muted-foreground">
-              Its explanation will appear here by itself as soon as it is ready. Slides that are done can
-              already be read.
-            </p>
-            <LectureStatusDetail lecture={lecture} className="mx-auto mt-5 max-w-xs text-left" />
-          </div>
+          lecture.status === 'queued' ? (
+            // Waiting in line is not work in progress: no spinner, and the place in line instead of a bar.
+            <div className="rounded-xl border border-dashed border-border-strong/60 px-6 py-10 text-center">
+              <Clock className="mx-auto h-5 w-5 text-muted-foreground" aria-hidden="true" />
+              <p className="mt-3 text-[15px] font-semibold text-foreground">This lecture is waiting its turn</p>
+              <p className="mx-auto mt-1 max-w-sm text-sm text-muted-foreground">
+                You can already look through the slides. The explanations appear here by themselves once the
+                lecture has been processed.
+              </p>
+              <LectureStatusDetail lecture={lecture} className="mx-auto mt-4 max-w-sm" />
+            </div>
+          ) : (
+            <div className="rounded-xl border border-dashed border-border-strong/60 px-6 py-10 text-center">
+              <Loader2 className="mx-auto h-5 w-5 animate-spin text-muted-foreground" aria-hidden="true" />
+              <p className="mt-3 text-[15px] font-semibold text-foreground">This slide is still being processed</p>
+              <p className="mx-auto mt-1 max-w-sm text-sm text-muted-foreground">
+                Its explanation will appear here by itself as soon as it is ready. Slides that are done can
+                already be read.
+              </p>
+              <LectureStatusDetail lecture={lecture} className="mx-auto mt-5 max-w-xs text-left" />
+            </div>
+          )
         ) : lecture.status === 'failed' ? (
           <Callout tone="danger" title="Processing stopped before this slide was explained">
             {lecture.error_message || 'Something went wrong while processing this lecture.'} You can delete the

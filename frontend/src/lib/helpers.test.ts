@@ -8,7 +8,20 @@ import {
   pluralize,
   titleFromFilename,
 } from './format'
-import { canOpenViewer, isActiveStatus, progressLabel, progressPercent, sortByRecent } from './lecture'
+import {
+  canOpenViewer,
+  cleanLectureTitle,
+  compareTitles,
+  isActiveStatus,
+  LECTURE_TITLE_MAX,
+  progressLabel,
+  progressPercent,
+  queueLabel,
+  queueSentence,
+  sortByRecent,
+  sortByTitle,
+  statusLabel,
+} from './lecture'
 import { apiUrlFromRuntimeConfig, joinUrl, normalizeBaseUrl } from './url'
 
 describe('format helpers', () => {
@@ -84,6 +97,77 @@ describe('lecture status helpers', () => {
       'Explaining slides: 12 of 30 done',
     )
     expect(progressLabel({ status: 'processing', slide_count: null, processed_slides: 0 })).toBe('Reading the PDF')
+  })
+
+  it('shows a waiting lecture with its place in line', () => {
+    expect(queueLabel(1)).toBe('next in line')
+    expect(queueLabel(3)).toBe('#3 in line')
+    expect(queueLabel(12)).toBe('#12 in line')
+    for (const unknown of [null, undefined, 0, -2, Number.NaN]) expect(queueLabel(unknown)).toBe('')
+
+    // The words on the status pill of a lecture row.
+    expect(statusLabel({ status: 'queued', queue_position: 3 })).toBe('Queued · #3 in line')
+    expect(statusLabel({ status: 'queued', queue_position: 1 })).toBe('Queued · next in line')
+    expect(statusLabel({ status: 'queued', queue_position: null })).toBe('Queued')
+    expect(statusLabel({ status: 'queued' })).toBe('Queued') // an older backend sends no position
+    // A place in line means nothing once the lecture has started.
+    expect(statusLabel({ status: 'processing', queue_position: 2 })).toBe('Processing')
+    expect(statusLabel({ status: 'completed', queue_position: null })).toBe('Ready')
+    expect(statusLabel({ status: 'failed' })).toBe('Failed')
+
+    expect(progressLabel({ status: 'queued', slide_count: null, processed_slides: 0, queue_position: 3 })).toBe(
+      '#3 in line to be processed',
+    )
+    expect(progressLabel({ status: 'queued', slide_count: null, processed_slides: 0, queue_position: 1 })).toBe(
+      'Next in line to be processed',
+    )
+    expect(progressLabel({ status: 'queued', slide_count: null, processed_slides: 0 })).toBe(
+      'Waiting in line to be processed',
+    )
+  })
+
+  it('explains waiting in one calm sentence: nothing is wrong and nothing needs doing', () => {
+    expect(queueSentence(1)).toMatch(/^Next in line\. It starts by itself/)
+    expect(queueSentence(4)).toBe('Lectures are processed two at a time. This one is #4 in line and starts by itself.')
+    expect(queueSentence(null)).toMatch(/^Waiting in line\. It starts by itself/)
+    for (const sentence of [queueSentence(1), queueSentence(4), queueSentence(undefined)]) {
+      expect(sentence).not.toMatch(/fail|error|try again|limit/i)
+    }
+  })
+
+  it('sorts titles alphabetically with numbers counted as numbers', () => {
+    const titles = ['CH 10', 'ch 2', 'CH 1', 'Lecture 10', 'lecture 9', 'Appendix', 'CH 2b', 'Zeta']
+    expect([...titles].sort(compareTitles)).toEqual([
+      'Appendix',
+      'CH 1',
+      'ch 2',
+      'CH 2b',
+      'CH 10',
+      'lecture 9',
+      'Lecture 10',
+      'Zeta',
+    ])
+    expect(compareTitles('Chapter 2', 'chapter 2')).toBe(0)
+    expect(compareTitles('Week 9', 'Week 10')).toBeLessThan(0)
+
+    const lectures = [
+      { title: 'CH 10', created_at: '2026-01-01T00:00:00Z' },
+      { title: 'CH 2', created_at: '2026-01-03T00:00:00Z' },
+      { title: 'ch 2', created_at: '2026-01-02T00:00:00Z' },
+    ]
+    const sorted = sortByTitle(lectures)
+    // Same title: the older upload first. The input is left as it was.
+    expect(sorted.map((lecture) => lecture.created_at.slice(8, 10))).toEqual(['02', '03', '01'])
+    expect(lectures[0]!.title).toBe('CH 10')
+  })
+
+  it('checks a new lecture title the way the backend does', () => {
+    expect(cleanLectureTitle('  CH 3:   Markov   chains ')).toEqual({ title: 'CH 3: Markov chains', error: null })
+    expect(cleanLectureTitle('x')).toEqual({ title: 'x', error: null })
+    expect(cleanLectureTitle('t'.repeat(LECTURE_TITLE_MAX)).title).toHaveLength(200)
+    expect(cleanLectureTitle('')).toEqual({ title: null, error: 'Give the lecture a title.' })
+    expect(cleanLectureTitle(' \n\t ').title).toBeNull()
+    expect(cleanLectureTitle('t'.repeat(LECTURE_TITLE_MAX + 1)).error).toMatch(/at most 200 characters/)
   })
 
   it('opens the viewer only when there is something to show', () => {

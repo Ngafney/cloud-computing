@@ -50,12 +50,15 @@ def test_a_lecture_is_processed_from_upload_to_study_guide(pipeline, course, s3,
 
     pipeline.start(client, lecture_id)
     status = client.get(f"/lectures/{lecture_id}/status")[1]
-    assert status == {"status": "processing", "slide_count": 3, "processed_slides": 0, "error_message": None}
+    assert status == {"status": "processing", "slide_count": 3, "processed_slides": 0, "error_message": None,
+                      "queue_position": None}
 
     delivered = pipeline.drain()
     assert [m["type"] for m in delivered] == ["batch", "finalize"]
+    # `hops` counts the invocations of this chain: the S3 event was the first.
     assert delivered[0] == {"type": "batch", "user_id": client.user["user_id"],
-                            "lecture_id": lecture_id, "start": 1}
+                            "lecture_id": lecture_id, "start": 1, "hops": 2}
+    assert delivered[1]["hops"] == 3
 
     status, result = client.get(f"/lectures/{lecture_id}")
     assert result["status"] == "completed" and result["completed_at"] and result["error_message"] is None
@@ -98,7 +101,7 @@ def test_batches_run_one_after_another_and_progress_is_visible(build, course, s3
     lecture_id = pipeline.upload(client, course_id, make_pdf(["text"] * 7))["lecture_id"]
     pipeline.start(client, lecture_id)
     assert pipeline.lambda_client.pending == [
-        {"type": "batch", "user_id": client.user["user_id"], "lecture_id": lecture_id, "start": 1}]
+        {"type": "batch", "user_id": client.user["user_id"], "lecture_id": lecture_id, "start": 1, "hops": 2}]
 
     progress = []
     while pipeline.lambda_client.pending:
@@ -271,7 +274,7 @@ def test_finalize_never_completes_a_lecture_with_missing_slides(pipeline, course
     pipeline.step()                                                              # finalize notices
     assert client.get(f"/lectures/{lecture_id}/status")[1]["status"] == "processing"
     assert pipeline.lambda_client.pending == [
-        {"type": "batch", "user_id": user_id, "lecture_id": lecture_id, "start": 2}]
+        {"type": "batch", "user_id": user_id, "lecture_id": lecture_id, "start": 2, "hops": 4}]
     assert bedrock_runtime.guide_requests() == []
     pipeline.drain()
     assert slide_numbers(s3, client, lecture_id) == [1, 2, 3]

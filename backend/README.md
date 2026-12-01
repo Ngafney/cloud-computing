@@ -24,7 +24,8 @@ Browser
                                                           |  "object created" event
                                                           v
                                      Processing Lambda (handlers/process.py)
-                                       start    -> check the PDF, reuse old results if identical
+                                       start    -> take a processing slot, or wait in line ("queued");
+                                                   check the PDF, reuse old results if identical
                                        batch    -> explain a few slides with Amazon Bedrock
                                        batch    -> ... (the function invokes itself for the next step)
                                        finalize -> write the study guide, mark "completed"
@@ -43,8 +44,8 @@ in the write-up.
 |---|---|---|---|
 | API Gateway | denied | **Lambda Function URL** for the API | No request throttling, usage plans or gateway-level auth. The function checks the sign-in token itself, and app limits apply (sign-in lockout, upload limits, daily AI budget). |
 | Amazon Cognito | denied | **Own e-mail + password sign-in** (`auth.py`) | We store password hashes ourselves (PBKDF2, 310,000 rounds). No MFA, password reset e-mails or hosted sign-in page. Accounts are created by the owner with `scripts/create_user.py`. |
-| DynamoDB | denied | **JSON documents in S3** (`repo.py`) | No queries or indexes: lists are "list a folder, then read each file" (fine for 20 lectures per user, not for thousands). Updates use S3 conditional writes (ETag + `If-Match`) instead of atomic counters, so a busy record is retried. Each read is an S3 request (slower than DynamoDB). |
-| SQS + dead-letter queue | denied | **Asynchronous Lambda invocations**: the processor invokes itself for the next batch | No queue we can inspect and no dead-letter queue. Lambda retries a failed step twice; the code counts attempts and marks the lecture `failed` on the third failure. A lecture with no progress for 75 minutes is also reported as `failed`. Lambda stops self-invocation chains after about 16 steps, so we keep a lecture to about 10. |
+| DynamoDB | denied | **JSON documents in S3** (`repo.py`) | No queries or indexes: lists are "list a folder, then read each file" (fine for 60 lectures per user, not for thousands). Updates use S3 conditional writes (ETag + `If-Match`) instead of atomic counters, so a busy record is retried. Each read is an S3 request (slower than DynamoDB). |
+| SQS + dead-letter queue | denied | **Asynchronous Lambda invocations**: the processor invokes itself for the next batch | No queue we can inspect and no dead-letter queue. Lambda retries a failed step twice; the code counts attempts and marks the lecture `failed` on the third failure. A lecture that got its slot and then made no progress for 75 minutes is also reported as `failed`. Lambda stops self-invocation chains after about 16 steps, so we keep a lecture to about 10. Lectures that have to wait their turn are held in line by the app itself, see "The processing queue". |
 | CloudFront | denied | **A Lambda that serves the frontend** (`web/app.py`) | No CDN or edge caching, and no custom domain. Files are limited to about 4 MB each. Hashed assets are cached by the browser for a year, which keeps repeat visits fast. |
 | IAM | allowed | One small role per function (created by the stack) | Nothing lost. If a different account cannot create roles, pass `ExecutionRoleArn` (see below). |
 
@@ -62,6 +63,7 @@ backend/
     handlers/process.py           the processing pipeline (start / batch / finalize)
     auth.py                       password hashing, signed tokens, login lockout
     repo.py                       records as JSON in S3, with optimistic concurrency
+    lecture_queue.py              who gets a processing slot and who waits in line (no SQS)
     storage.py                    S3 key layout, presigned URLs, conditional writes
     bedrock.py                    Bedrock wrapper (Converse + embeddings): budget guard, retries, cost
     generation.py                 one page -> Slide; slides -> study guide
@@ -95,7 +97,7 @@ python -m venv .venv
 .venv/Scripts/python -m pytest
 ```
 
-About 840 tests, 45 seconds. AWS is replaced by small in-memory fakes (`tests/fakes.py`):
+About 1,015 tests, 60 seconds. AWS is replaced by small in-memory fakes (`tests/fakes.py`):
 an S3 that understands ETags and conditional writes, a Bedrock that returns scripted
 answers, and a Lambda client that records invocations. `test_s3_with_moto.py` repeats the
 key S3 checks against the `moto` library (skipped if moto is not installed).
@@ -111,8 +113,11 @@ Use a shorter path (or `subst S: <repo folder>` and work from `S:`).
 
 1. **Upload.** `POST /lectures/upload` checks the limits, writes `lecture.json` with status
    `awaiting_upload` and returns a presigned S3 form. S3 itself enforces the size limit and
-   `Content-Type: application/pdf`. When the file is in S3 the status shows `queued`.
-2. **Start** (S3 event). Opens the PDF with PyMuPDF. A file that is not a PDF, is
+   `Content-Type: application/pdf`. An upload is never refused because other lectures are
+   still being processed: when the file is in S3 the lecture is `queued`.
+2. **Start** (S3 event, or a "start" message for a lecture that waited). The lecture needs one
+   of the user's two processing slots first: without one it stays `queued` and this step ends
+   (see "The processing queue" below). With a slot it opens the PDF with PyMuPDF. A file that is not a PDF, is
    password-protected or has more than 50 pages fails with a readable `error_message`.
    The SHA-256 of the file is compared with the user's earlier **completed** lectures:
    same file, same mode and same model means the slides and guide are **copied** and the
@@ -187,6 +192,78 @@ one short line without punctuation in the middle of the page is taken for a sect
 divider; an unlabelled sketch that is too faint or too thin to show at 96 pixels could be
 missed; two different slides with the same heading and at least 90 % of the same words
 are taken for a build. `SLIDE_ANALYSIS_ENABLED=false` switches the whole feature off.
+
+### The processing queue (without SQS)
+
+A student can drop a whole course's chapters at once. All of them are uploaded, but at most
+`MAX_ACTIVE_LECTURES_PER_USER` (2) lectures of one user are processed at the same time: that
+bounds the Bedrock spend and the number of parallel Lambda runs. The rest wait. SQS is blocked
+in the lab account, so there is no queue service. **The line is the lecture records
+themselves** (`lecture_queue.py`):
+
+| Status | Holds a slot? | |
+|---|---|---|
+| `awaiting_upload` | no | the upload link was handed out, the PDF is not in S3. Never counted, so an abandoned upload cannot block anything |
+| `queued` | no | the PDF is in S3 and the lecture waits. The API shows its place as `queue_position` (1 = next) |
+| `processing`, `generating_study_guide` | yes | unless it is "stuck" (no progress for 75 minutes): a dead lecture must not block the line |
+| `completed`, `failed` | no | |
+
+The line is per user and oldest upload first (`created_at`). Different users never wait for
+each other.
+
+**Taking a slot is one conditional write.** `LectureQueue.claim_waiting` lists the user's
+lectures, and while a slot is free it moves the lecture at the head of the line from `queued`
+to `processing` with `If-Match` on its `lecture.json`. Whoever wins that write sends the
+lecture's `{"type": "start"}` message; everybody else sees the lecture as taken and looks
+again. So two lectures finishing at the same moment can never start the same waiting lecture
+twice. If the message cannot be sent, the slot is handed back (`processing` → `queued`). A
+second "start" for a lecture that is already running does no paid work: the lease lets one
+invocation in, and finished slides and the study guide are never redone. One race a write on
+a single record cannot see (an older upload joins the line between "look" and "take") is
+caught right after the write: more lectures hold a slot than the limit allows, so the taker
+steps back and looks again.
+
+**Who looks for a free slot:**
+
+1. *The upload event.* The S3 event for a new PDF runs `start`. With a free slot (and nobody
+   older waiting) the lecture takes it and is processed in the same invocation. Otherwise it
+   is marked `queued` (and `upload_seen`) and the invocation ends without doing any work.
+2. *A lecture that finishes.* When a lecture completes (also as a copy of an earlier upload)
+   or fails, the processing function gives its slot to the oldest waiting lecture and sends
+   that lecture's "start" message.
+3. *The API*, as the safety net and for deletions. Deleting a lecture or a course frees a
+   slot. And whenever the API lists lectures (`GET /courses`, `GET /courses/{id}/lectures`)
+   or reports on a waiting lecture (`GET /lectures/{id}`, `.../status`) and sees a free slot
+   next to a waiting lecture, it takes the slot and sends the "start" itself. The browser
+   asks every few seconds while something waits, so a lost invocation costs a few seconds.
+   - A fresh upload is left to its own S3 event for `QUEUE_KICK_GRACE_S` (15 s), so the API
+     and the event do not start two chains for the same lecture.
+   - The same lecture is started by the API at most once per `QUEUE_KICK_INTERVAL_S` (60 s).
+     The marker is one small file per user, `users/<user>/queue_kick.json`. It is only read
+     when there really is something to start, so normal polling costs nothing extra.
+   - A lecture that got a slot but whose first step never ran (no slide count, no lease, for
+     `QUEUE_RESTART_AFTER_S` = 5 minutes) is sent its "start" again.
+
+**Why the API matters: Lambda's loop detection.** Lambda stops a chain of invocations of the
+same function after about 16 (recursive loop detection), without an error. One lecture needs
+up to 11 (start, 8 batches, finalize, flashcards). A finished lecture that started the next
+one, which starts the next one, would be cut off in the middle of the second or third
+lecture, and that lecture would sit in "processing" until it is reported as stuck. So every
+message carries `hops`, its position in the chain, and a finished lecture only hands over
+inside its own chain while a whole lecture still fits (`hops + 11 <= MAX_CHAIN_HOPS`, default
+16). Otherwise it logs `queue_handoff_deferred` and leaves the lecture `queued`; the API
+starts it on the student's next request, which begins a new chain. The consequence: with the
+app open, a long line drains by itself; **with the app closed, the lectures already being
+processed finish, a short one (up to about 15 slides) still starts the next, and the rest
+wait until the student opens the app again.** Nothing is lost and nothing fails. If the owner ever sets recursive loop detection
+to "Allow" for the processing function, `MAX_CHAIN_HOPS=0` switches the check off and the
+whole line drains without the browser.
+
+**"Stuck" lectures.** Waiting has no time limit. The 75-minute check only looks at lectures
+that hold a slot, and taking the slot writes `updated_at`, so the clock starts then.
+
+Log events: `lecture_queued`, `lecture_dequeued` (with `hops`; `stage: "api"` when the API did
+it), `queue_handoff_deferred`, `queue_start_not_sent`, `lecture_restarted`, `queue_error`.
 
 Safety nets:
 
@@ -317,6 +394,20 @@ How it runs:
   are left, or the model has a temporary problem, the cards move to one follow-up
   `flashcards` invocation instead. A failure never fails the lecture: it is recorded as
   `flashcards_status: "failed"` and the student can ask again from the Flashcards tab.
+- **Asking early.** A student does not have to wait for processing to finish before asking
+  for flashcards or a quiz. For a lecture that is still `queued`, `processing` or
+  `generating_study_guide` the API only stores the request: `flashcards_status: "queued"` on
+  the lecture record, or a quiz document with `status: "queued"` plus `quizzes_waiting` on the
+  lecture record. Nothing is invoked. The write that marks the lecture `completed` turns
+  queued flashcards into `generating` in the same step, and right after it the processing
+  function starts every queued quiz (`queued` → `generating`, one conditional write each,
+  then the job message). A lecture that completes as a copy of an earlier upload does the
+  same. If the processing function could not do it, the API does when the student next opens
+  the quiz or the list. A queued quiz is never "stuck" (its 20-minute clock starts with
+  `generation_started_at`), and if the lecture fails it is shown as failed. Only a lecture
+  that will never finish by itself (`failed`, or `awaiting_upload`) is still refused with 409.
+- **Several quizzes at once.** Each request is its own quiz document and its own job, so
+  quizzes can be asked for one after another; the daily limit is the only cap.
 - **Idempotent and bounded**, like the rest of the pipeline: one worker at a time (the
   lecture lease for flashcards, a lease inside the quiz document for a quiz), existing
   results are never regenerated, invalid model output gets one retry, and a job that keeps
@@ -375,7 +466,7 @@ Set through `template.yaml` parameters (override with `sam deploy --parameter-ov
 | `DailyBudgetUsd` | `DAILY_BUDGET_USD` | `2` | app-level daily AI spending limit (UTC day) |
 | `MaxSlidesPerPdf` | `MAX_SLIDES_PER_PDF` | `50` | |
 | `MaxPdfMb` | `MAX_PDF_MB` | `25` | |
-| `MaxLecturesPerUser` | `MAX_LECTURES_PER_USER` | `20` | |
+| `MaxLecturesPerUser` | `MAX_LECTURES_PER_USER` | `60` | lectures a user may keep. How many are processed at once is a different limit (2, see below) |
 | `SlidesPerBatch` | `SLIDES_PER_BATCH` | `5` | slides per invocation (raised automatically for decks over 40 slides) |
 | `ImageMaxPx` | `IMAGE_MAX_PX` | `1024` | smaller is cheaper |
 | `ProcessingMode` | `DEFAULT_PROCESSING_MODE` | `multimodal` | used when an upload does not choose a mode |
@@ -386,8 +477,19 @@ Set through `template.yaml` parameters (override with `sam deploy --parameter-ov
 | `ExecutionRoleArn` | (IAM only) | empty | see below |
 
 More knobs with sensible defaults live in `config.py` (output token limits, retry counts,
-two lectures processed at once per user, hybrid threshold, token lifetime, lockout, and
-the tutor's `TUTOR_TOP_K`, `TUTOR_MIN_SIMILARITY`, `TUTOR_MAX_OUTPUT_TOKENS`).
+hybrid threshold, token lifetime, lockout, and the tutor's `TUTOR_TOP_K`,
+`TUTOR_MIN_SIMILARITY`, `TUTOR_MAX_OUTPUT_TOKENS`).
+
+The processing queue has its own knobs there (environment variables without a template
+parameter):
+
+| Environment variable | Default | Meaning |
+|---|---|---|
+| `MAX_ACTIVE_LECTURES_PER_USER` | `2` | lectures of one user processed at the same time; the rest wait in line |
+| `MAX_CHAIN_HOPS` | `16` | Lambda's limit on a chain of self-invocations. A finished lecture starts the next one itself only while a whole lecture (11 hops) still fits. `0` = no check |
+| `QUEUE_KICK_GRACE_S` | `15` | how long the API leaves a fresh upload to its own S3 event |
+| `QUEUE_KICK_INTERVAL_S` | `60` | the API starts the same waiting lecture at most this often |
+| `QUEUE_RESTART_AFTER_S` | `300` | a lecture that got a slot but never began is sent its "start" again after this |
 
 Slide awareness has its own knobs there. They are environment variables without a
 template parameter, so the defaults apply unless the owner adds them to the function:
@@ -437,7 +539,7 @@ billed as input tokens, so it is already included in the measured token counts.
 | processing | `lambda:InvokeFunction` | the `<stack>-process` function (itself) |
 | API (tutor) | `bedrock:InvokeModel` | the same Nova models and inference profile |
 | API, processing (tutor) | `bedrock:InvokeModel` | `arn:aws:bedrock:<region>::foundation-model/amazon.titan-embed-text-v2:0` |
-| API (tutor) | `lambda:InvokeFunction` | the `<stack>-process` function (to build a missing search index, and to start flashcard and quiz jobs) |
+| API (tutor) | `lambda:InvokeFunction` | the `<stack>-process` function (to build a missing search index, to start flashcard and quiz jobs, and to start a lecture that waited in line) |
 
 ## Deploying (owner only)
 
@@ -507,6 +609,12 @@ deployment packages; delete it too when the project is over.
 ## Known limits and where to extend
 
 - The S3 "database" suits a class-sized demo, not thousands of users (see the table above).
+- The processing queue drains by itself only while the student's browser is open, beyond the
+  first hand-over (see "Why the API matters" under "The processing queue"). The limit of two
+  lectures at once is per user: there is still no cap across users.
+- Showing a waiting lecture its place in line reads all of the user's lecture records (one
+  list call plus one read per lecture). The frontend therefore refreshes the course list
+  while something waits, instead of asking for every waiting row separately.
 - Tutor and embeddings (P1): follow the pattern of `study/` (flashcards and quizzes): a
   generation function, a hook in `Processor._finalize` or a job message, the result stored
   under the lecture prefix, and routes mixed into `handlers/api.py`.

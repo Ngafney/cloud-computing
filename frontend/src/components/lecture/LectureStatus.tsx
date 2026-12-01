@@ -3,10 +3,10 @@ import type { Lecture } from '@/api/types'
 import { Badge, Progress } from '@/components/ui/primitives'
 import { isAwaitingProcessing, type UploadItem } from '@/features/uploads'
 import { cn } from '@/lib/cn'
-import { isActiveStatus, progressLabel, progressPercent, STATUS_LABELS } from '@/lib/lecture'
+import { isActiveStatus, progressLabel, progressPercent, queueSentence, STATUS_LABELS, statusLabel } from '@/lib/lecture'
 
 type Props = {
-  lecture: Pick<Lecture, 'status' | 'slide_count' | 'processed_slides' | 'error_message'>
+  lecture: Pick<Lecture, 'status' | 'slide_count' | 'processed_slides' | 'error_message' | 'queue_position'>
   /** The upload started in this browser tab for this lecture, if any. */
   upload?: UploadItem
 }
@@ -35,13 +35,14 @@ function describe({ lecture, upload }: Props) {
   }
   return {
     kind: lecture.status,
-    badge: STATUS_LABELS[lecture.status],
+    // A lecture that waits shows its place: "Queued · #3 in line".
+    badge: statusLabel(lecture),
     percent: progressPercent(lecture),
     label: progressLabel(lecture),
   }
 }
 
-/** The coloured pill: Ready, Processing, Failed and so on. */
+/** The coloured pill: Ready, Processing, Queued · #3 in line, Failed and so on. */
 export function LectureStatusBadge(props: Props) {
   const state = describe(props)
   switch (state.kind) {
@@ -67,8 +68,9 @@ export function LectureStatusBadge(props: Props) {
         </Badge>
       )
     case 'queued':
+      // Waiting is not work in progress and not a problem: a quiet pill, no spinner.
       return (
-        <Badge tone="accent">
+        <Badge tone="neutral">
           <Clock className="h-3 w-3" aria-hidden="true" />
           {state.badge}
         </Badge>
@@ -85,7 +87,8 @@ export function LectureStatusBadge(props: Props) {
 
 /**
  * The line under a lecture: a live progress bar while it is uploading or being
- * processed, the reason if it failed, and nothing once it is ready.
+ * processed, one calm sentence while it waits in line, the reason if it
+ * failed, and nothing once it is ready.
  */
 export function LectureStatusDetail({ lecture, upload, className }: Props & { className?: string }) {
   const state = describe({ lecture, upload })
@@ -103,6 +106,14 @@ export function LectureStatusDetail({ lecture, upload, className }: Props & { cl
     return (
       <p className={cn('text-[13px] text-muted-foreground', className)}>
         The file didn’t finish uploading. Delete this lecture and upload the PDF again.
+      </p>
+    )
+  }
+
+  if (state.kind === 'queued') {
+    return (
+      <p className={cn('text-[13px] text-muted-foreground', className)} aria-live="polite">
+        {queueSentence(lecture.queue_position)}
       </p>
     )
   }

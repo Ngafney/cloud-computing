@@ -1,8 +1,9 @@
-import { ArrowLeft, SearchX, Sparkles } from 'lucide-react'
+import { ArrowLeft, Clock, SearchX, Sparkles } from 'lucide-react'
 import { useState } from 'react'
 import { errorMessage, isNotFound } from '@/api/errors'
 import { useQuiz } from '@/api/studyQueries'
 import type { Lecture } from '@/api/types'
+import { LectureStatusDetail } from '@/components/lecture/LectureStatus'
 import { Button } from '@/components/ui/button'
 import { Callout, Card, EmptyState, Progress, Skeleton, SkeletonText } from '@/components/ui/primitives'
 import { quizTitle, typesLabel } from '@/lib/quiz'
@@ -80,6 +81,25 @@ export function QuizView({ lecture, quizId, onClose }: QuizViewProps) {
       <p className="text-[13px] text-muted-foreground">{typesLabel(quiz.types)}</p>
     </div>
   )
+
+  if (quiz.status === 'queued') {
+    return (
+      <div>
+        {back}
+        <Card className="mx-auto mt-4 max-w-lg p-6 text-center" role="status">
+          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-accent-soft text-accent">
+            <Clock className="h-5 w-5" aria-hidden="true" />
+          </div>
+          <p className="mt-4 text-[15px] font-semibold text-foreground">This quiz is in line</p>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {quizTitle(quiz)} from {lecture.title}. It will be written automatically as soon as the lecture has
+            finished processing, and this page updates by itself.
+          </p>
+          <LectureStatusDetail lecture={lecture} className="mx-auto mt-5 max-w-xs text-left" />
+        </Card>
+      </div>
+    )
+  }
 
   if (quiz.status === 'generating') {
     return (

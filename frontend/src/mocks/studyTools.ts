@@ -6,6 +6,10 @@
  * hand-written sample data, but the rules are the real ones: answers stay
  * hidden until a quiz is submitted, grading is deterministic, short answers
  * are self-graded, and at most 10 quizzes can be requested per day.
+ *
+ * As on the real backend, cards and quizzes can be asked for while the lecture
+ * is still waiting or being processed. They are then "queued" and start by
+ * themselves once the lecture is completed.
  */
 import type {
   CardState,
@@ -58,14 +62,17 @@ type QuizRecord = {
   requested: number
   types: QuestionType[]
   createdAt: number
-  readyAt: number
+  /** null = asked for early: it waits until the lecture has finished processing. */
+  readyAt: number | null
   questions: StoredQuestion[]
   attempts: Attempt[]
 }
 
 type LectureStudy = {
-  /** null = never requested. */
+  /** null = never requested (or still waiting for the lecture, see `flashcardsWaiting`). */
   flashcards: { readyAt: number; cards: Flashcard[] } | null
+  /** Asked for before the lecture was ready. */
+  flashcardsWaiting: boolean
   progress: Record<string, CardState>
   quizzes: Map<string, QuizRecord>
 }
@@ -121,7 +128,7 @@ function seedQuiz(lecture: Lecture, now: number): QuizRecord {
 function stateFor(lecture: Lecture, now: number): LectureStudy {
   let state = lectures.get(lecture.lecture_id)
   if (!state) {
-    state = { flashcards: null, progress: {}, quizzes: new Map() }
+    state = { flashcards: null, flashcardsWaiting: false, progress: {}, quizzes: new Map() }
     if (lecture.lecture_id === SAMPLE_LECTURE_ID) {
       // The sample lecture comes with a finished deck and one quiz that is ready to take.
       const generated = Date.parse(lecture.completed_at ?? '') || now
@@ -134,9 +141,32 @@ function stateFor(lecture: Lecture, now: number): LectureStudy {
   return state
 }
 
+/** Still on its way to "completed" by itself: study tools can be asked for already. */
+function isOnItsWay(lecture: Lecture): boolean {
+  return (
+    lecture.status === 'queued' || lecture.status === 'processing' || lecture.status === 'generating_study_guide'
+  )
+}
+
+/** The lecture is ready: start the cards and quizzes that were asked for while it was not. */
+function startWhatWaited(state: LectureStudy, lecture: Lecture, slides: Slide[], now: number): void {
+  if (lecture.status !== 'completed') return
+  const completedAt = Date.parse(lecture.completed_at ?? '')
+  const startedAt = Number.isFinite(completedAt) ? Math.min(completedAt, now) : now
+  if (state.flashcardsWaiting && !state.flashcards) {
+    state.flashcards = { readyAt: startedAt + MOCK_FLASHCARDS_MS, cards: placeholderFlashcards(slides) }
+  }
+  state.flashcardsWaiting = false
+  for (const quiz of state.quizzes.values()) {
+    if (quiz.readyAt !== null) continue
+    quiz.readyAt = startedAt + MOCK_QUIZ_MS
+    quiz.questions = placeholderQuestions(slides, quiz.difficulty, quiz.requested, quiz.types)
+  }
+}
+
 /* ---------- Flashcards ---------- */
 
-function flashcardsView(state: LectureStudy, now: number): FlashcardsResponse {
+function flashcardsView(state: LectureStudy, lecture: Lecture, now: number): FlashcardsResponse {
   const empty: FlashcardsResponse = {
     status: 'not_generated',
     cards: [],
@@ -145,7 +175,7 @@ function flashcardsView(state: LectureStudy, now: number): FlashcardsResponse {
     progress: {},
     error_message: null,
   }
-  if (!state.flashcards) return empty
+  if (!state.flashcards) return state.flashcardsWaiting && isOnItsWay(lecture) ? { ...empty, status: 'queued' } : empty
   if (now < state.flashcards.readyAt) return { ...empty, status: 'generating' }
   return {
     status: 'ready',
@@ -260,12 +290,15 @@ function resultView(quiz: QuizRecord, attempt: Attempt): QuizResult {
   }
 }
 
-function summaryOf(quiz: QuizRecord, now: number): QuizSummary {
-  const ready = now >= quiz.readyAt
+function summaryOf(quiz: QuizRecord, lecture: Lecture, now: number): QuizSummary {
+  const waiting = quiz.readyAt === null
+  // A quiz that waits for a lecture that failed will never be written.
+  const lost = waiting && lecture.status === 'failed'
+  const ready = quiz.readyAt !== null && now >= quiz.readyAt
   const scores = quiz.attempts.map((attempt) => scoreOf(attempt, quiz.questions.length).percent)
   return {
     quiz_id: quiz.quiz_id,
-    status: ready ? 'ready' : 'generating',
+    status: lost ? 'failed' : waiting ? 'queued' : ready ? 'ready' : 'generating',
     difficulty: quiz.difficulty,
     count: ready ? quiz.questions.length : quiz.requested,
     requested_count: quiz.requested,
@@ -273,7 +306,7 @@ function summaryOf(quiz: QuizRecord, now: number): QuizSummary {
     created_at: iso(quiz.createdAt),
     attempt_count: quiz.attempts.length,
     best_score: scores.length ? Math.max(...scores) : null,
-    error_message: null,
+    error_message: lost ? 'The lecture could not be processed, so this quiz was not written.' : null,
   }
 }
 
@@ -284,15 +317,15 @@ function publicQuestion(question: StoredQuestion, reveal: boolean): QuizQuestion
     : visible
 }
 
-function quizView(quiz: QuizRecord, lectureId: string, now: number): Quiz {
-  const summary = summaryOf(quiz, now)
+function quizView(quiz: QuizRecord, lecture: Lecture, now: number): Quiz {
+  const summary = summaryOf(quiz, lecture, now)
   const ready = summary.status === 'ready'
   const latest = quiz.attempts[quiz.attempts.length - 1]
   const submitted = !!latest
   return {
     ...summary,
-    lecture_id: lectureId,
-    generated_at: ready ? iso(quiz.readyAt) : null,
+    lecture_id: lecture.lecture_id,
+    generated_at: ready && quiz.readyAt !== null ? iso(quiz.readyAt) : null,
     model_id: ready ? SAMPLE_MODEL_ID : '',
     submitted,
     questions: ready ? quiz.questions.map((question) => publicQuestion(question, submitted)) : [],
@@ -330,18 +363,24 @@ export function handleStudyRoute(request: StudyRequest): StudyReply | null {
   const [area, second, third] = segments
   const is = (m: string, length: number) => method === m && segments.length === length
   const state = stateFor(lecture, now)
-  const notReady = () => fail(409, 'lecture_not_ready', 'This lecture has not finished processing yet.')
+  startWhatWaited(state, lecture, slides, now)
+  // Only a lecture that will never finish by itself is refused: it failed, or its file never arrived.
+  const usable = lecture.status === 'completed' || isOnItsWay(lecture)
+  const notReady = () =>
+    fail(409, 'lecture_not_ready', 'This lecture could not be processed, so there is nothing to study from yet.')
 
   if (area === 'flashcards') {
-    if (is('GET', 1)) return ok(flashcardsView(state, now))
+    if (is('GET', 1)) return ok(flashcardsView(state, lecture, now))
 
     if (is('POST', 1)) {
-      if (lecture.status !== 'completed') return notReady()
-      if (!state.flashcards) {
+      if (!usable) return notReady()
+      if (lecture.status !== 'completed') {
+        state.flashcardsWaiting = true // written when the lecture is ready
+      } else if (!state.flashcards) {
         state.flashcards = { readyAt: now + MOCK_FLASHCARDS_MS, cards: placeholderFlashcards(slides) }
       }
-      const view = flashcardsView(state, now)
-      return ok(view, view.status === 'generating' ? 202 : 200)
+      const view = flashcardsView(state, lecture, now)
+      return ok(view, view.status === 'ready' ? 200 : 202)
     }
 
     if (second === 'progress' && is('PUT', 2)) {
@@ -352,7 +391,7 @@ export function handleStudyRoute(request: StudyRequest): StudyReply | null {
       if (cardState !== null && cardState !== 'known' && cardState !== 'review') {
         return fail(400, 'validation_error', '\'state\' must be "known", "review" or null.')
       }
-      if (flashcardsView(state, now).status !== 'ready') {
+      if (flashcardsView(state, lecture, now).status !== 'ready') {
         return fail(404, 'flashcards_not_ready', 'This lecture has no flashcards yet.')
       }
       if (!state.flashcards!.cards.some((card) => card.card_id === cardId)) {
@@ -370,14 +409,14 @@ export function handleStudyRoute(request: StudyRequest): StudyReply | null {
   if (is('GET', 1)) {
     const quizzes = [...state.quizzes.values()]
       .sort((a, b) => b.createdAt - a.createdAt)
-      .map((quiz) => summaryOf(quiz, now))
+      .map((quiz) => summaryOf(quiz, lecture, now))
     return ok({ quizzes })
   }
 
   if (is('POST', 1)) {
     const parsed = readQuizRequest(request.body())
     if ('status' in parsed) return parsed
-    if (lecture.status !== 'completed') return notReady()
+    if (!usable) return notReady()
     if (quizRequests >= MOCK_MAX_QUIZZES_PER_DAY) {
       return fail(
         429,
@@ -386,8 +425,11 @@ export function handleStudyRoute(request: StudyRequest): StudyReply | null {
       )
     }
     quizRequests++
-    const questions =
-      lecture.lecture_id === SAMPLE_LECTURE_ID
+    // Several quizzes can be asked for one after another: each is its own entry in the list.
+    const waits = lecture.status !== 'completed'
+    const questions = waits
+      ? [] // written once the lecture is ready (startWhatWaited)
+      : lecture.lecture_id === SAMPLE_LECTURE_ID
         ? pickSampleQuestions(parsed.difficulty, parsed.count, parsed.types)
         : placeholderQuestions(slides, parsed.difficulty, parsed.count, parsed.types)
     const quiz: QuizRecord = {
@@ -396,22 +438,22 @@ export function handleStudyRoute(request: StudyRequest): StudyReply | null {
       requested: parsed.count,
       types: parsed.types,
       createdAt: now,
-      readyAt: now + MOCK_QUIZ_MS,
+      readyAt: waits ? null : now + MOCK_QUIZ_MS,
       questions,
       attempts: [],
     }
     state.quizzes.set(quiz.quiz_id, quiz)
-    return ok({ quiz_id: quiz.quiz_id, status: 'generating' }, 202)
+    return ok({ quiz_id: quiz.quiz_id, status: waits ? 'queued' : 'generating' }, 202)
   }
 
   const quiz = second ? state.quizzes.get(second) : undefined
   if (!quiz) return second ? fail(404, 'quiz_not_found', 'Quiz not found.') : null
 
-  if (is('GET', 2)) return ok(quizView(quiz, lecture.lecture_id, now))
+  if (is('GET', 2)) return ok(quizView(quiz, lecture, now))
 
   if (third === 'submit' && (is('POST', 3) || is('PATCH', 3))) {
     const body = request.body()
-    if (now < quiz.readyAt) return fail(409, 'quiz_not_ready', 'This quiz is not ready yet.')
+    if (quiz.readyAt === null || now < quiz.readyAt) return fail(409, 'quiz_not_ready', 'This quiz is not ready yet.')
 
     if (method === 'POST') {
       const answers = body.answers

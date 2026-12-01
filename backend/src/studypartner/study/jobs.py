@@ -11,6 +11,12 @@ New lectures also get their flashcards right after the study guide, inside the
 lecture: it is recorded as `flashcards_status: "failed"` and the student can
 ask again from the Flashcards tab.
 
+Flashcards and quizzes that were asked for while the lecture was still waiting
+or being processed are stored as "queued" (study/store.py). They are started
+here the moment the lecture is completed: `on_lecture_completing` (inside the
+write that completes the lecture), `start_waiting_quizzes` and
+`after_lecture_copied`.
+
 Like the rest of the pipeline every job is idempotent and bounded:
   * one worker at a time (the lecture lease for flashcards, a lease inside the
     quiz document for a quiz), so a duplicate event cannot pay twice;
@@ -20,7 +26,7 @@ Like the rest of the pipeline every job is idempotent and bounded:
 from __future__ import annotations
 
 import time
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 from .. import storage as keys
 from ..bedrock import BedrockClient
@@ -31,7 +37,7 @@ from ..storage import S3Storage
 from ..util import error_code, is_valid_id, log_event, new_id, now_iso, where_it_failed
 from . import generate
 from .settings import StudySettings
-from .store import StudyStore
+from .store import WAITING, StudyStore
 
 JOB_TYPES = ("flashcards", "quiz")
 RETRIES_MESSAGE = "This could not be generated after several attempts. Please try again later."
@@ -89,8 +95,44 @@ class StudyJobs:
                       error=type(exc).__name__, aws_code=error_code(exc), where=where_it_failed(exc))
             return None
 
+    @staticmethod
+    def on_lecture_completing(doc: dict) -> None:
+        """Called inside the write that marks a lecture `completed` (never raises).
+
+        Flashcards that were asked for early stop waiting in that same write, so
+        the Flashcards tab never shows "queued" for a finished lecture.
+        """
+        if doc.get("flashcards_status") == WAITING:
+            doc.update(flashcards_status="generating", flashcards_requested_at=now_iso(),
+                       flashcards_error=None, flashcards_attempts=0)
+
+    def start_waiting_quizzes(self, lecture: dict, send: Callable[[dict], Any]) -> int:
+        """Start the quizzes that were asked for before this lecture was completed. Never raises."""
+        try:
+            if not lecture.get("quizzes_waiting"):
+                return 0                    # nothing was asked for: no need to list the quiz folder
+            return self.store.start_waiting_quizzes(lecture["user_id"], lecture["lecture_id"], send)
+        except Exception as exc:
+            log_event("stage_error", lecture_id=lecture.get("lecture_id"), stage="waiting_quizzes",
+                      error=type(exc).__name__, aws_code=error_code(exc), where=where_it_failed(exc))
+            return 0
+
+    def after_lecture_copied(self, lecture: dict, send: Callable[[dict], Any]) -> Optional[dict]:
+        """A lecture that reused an earlier upload's results was completed in its `start` step.
+
+        Its flashcards are normally copied only when the student asks. If they
+        already asked while it waited in line, return the job message for them;
+        waiting quizzes are started too. Never raises.
+        """
+        self.start_waiting_quizzes(lecture, send)
+        if lecture.get("flashcards_status") == "generating":
+            return {"type": "flashcards", "user_id": lecture["user_id"], "lecture_id": lecture["lecture_id"]}
+        return None
+
     def _after_lecture_completed(self, lecture: dict, context: Any) -> Optional[dict]:
-        if not self.settings.flashcards_on_finalize:
+        # "generating" here means: asked for while the lecture was processed (on_lecture_completing).
+        asked_for = lecture.get("flashcards_status") == "generating"
+        if not self.settings.flashcards_on_finalize and not asked_for:
             return None
         user_id, lecture_id = lecture["user_id"], lecture["lecture_id"]
         follow_up = {"type": "flashcards", "user_id": user_id, "lecture_id": lecture_id}

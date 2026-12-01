@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo } from 'react'
 import { api } from '@/api/client'
 import { queryKeys } from '@/api/queries'
+import { studyKeys } from '@/api/studyQueries'
 import type { Lecture } from '@/api/types'
 import { STATUS_POLL_MS } from '@/config'
 import { isActiveStatus, isFinishedStatus } from '@/lib/lecture'
@@ -14,8 +15,15 @@ import { isAwaitingProcessing, useUploadForLecture } from './uploads'
  * `GET /lectures/{id}/status` every 3 seconds (docs/API.md) and returns the
  * lecture with the newest status merged in. When processing finishes, or
  * another slide is done, it refreshes the data that depends on it.
+ *
+ * `pollQueued: false` is for rows in a list: while lectures wait in line the
+ * list itself is refreshed (one request for every row, see `useCourseLectures`),
+ * so a waiting row does not ask on its own.
  */
-export function useLiveLecture<T extends Lecture>(lecture: T | undefined): T | undefined {
+export function useLiveLecture<T extends Lecture>(
+  lecture: T | undefined,
+  { pollQueued = true }: { pollQueued?: boolean } = {},
+): T | undefined {
   const queryClient = useQueryClient()
   const lectureId = lecture?.lecture_id
   const courseId = lecture?.course_id
@@ -24,7 +32,8 @@ export function useLiveLecture<T extends Lecture>(lecture: T | undefined): T | u
 
   const shouldPoll =
     !!listedStatus &&
-    (isActiveStatus(listedStatus) || (listedStatus === 'awaiting_upload' && isAwaitingProcessing(upload)))
+    ((isActiveStatus(listedStatus) && (pollQueued || listedStatus !== 'queued')) ||
+      (listedStatus === 'awaiting_upload' && isAwaitingProcessing(upload)))
 
   const { data: polled, dataUpdatedAt } = useQuery({
     queryKey: queryKeys.status(lectureId ?? ''),
@@ -56,6 +65,10 @@ export function useLiveLecture<T extends Lecture>(lecture: T | undefined): T | u
       void queryClient.invalidateQueries({ queryKey: queryKeys.slides(lectureId) })
       void queryClient.invalidateQueries({ queryKey: queryKeys.studyGuide(lectureId) })
       void queryClient.invalidateQueries({ queryKey: queryKeys.metrics })
+      // Flashcards and quizzes that were asked for early start now.
+      void queryClient.invalidateQueries({ queryKey: studyKeys.flashcards(lectureId) })
+      void queryClient.invalidateQueries({ queryKey: studyKeys.quizzes(lectureId) })
+      void queryClient.invalidateQueries({ queryKey: ['quiz', lectureId] })
     }
   }, [queryClient, lectureId, courseId, liveStatus, listedStatus, dataUpdatedAt])
 
@@ -64,6 +77,7 @@ export function useLiveLecture<T extends Lecture>(lecture: T | undefined): T | u
     return {
       ...lecture,
       status: live.status,
+      queue_position: live.queue_position ?? null,
       slide_count: live.slide_count,
       processed_slides: live.processed_slides,
       error_message: live.error_message,

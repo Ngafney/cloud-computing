@@ -2,7 +2,14 @@ import type { Lecture, LectureStatus, ProcessingMode } from '@/api/types'
 
 /** Pure helpers about lecture status. Covered by helpers.test.ts. */
 
-type ProgressFields = Pick<Lecture, 'status' | 'slide_count' | 'processed_slides'>
+type ProgressFields = Pick<Lecture, 'status' | 'slide_count' | 'processed_slides'> & {
+  queue_position?: number | null
+}
+
+/** How many lectures of one student are processed at the same time. The others wait in line. */
+export const LECTURES_PROCESSED_AT_ONCE = 2
+/** Longest lecture title the backend accepts. */
+export const LECTURE_TITLE_MAX = 200
 
 const ACTIVE: ReadonlySet<LectureStatus> = new Set(['queued', 'processing', 'generating_study_guide'])
 
@@ -23,6 +30,27 @@ export const STATUS_LABELS: Record<LectureStatus, string> = {
   generating_study_guide: 'Writing study guide',
   completed: 'Ready',
   failed: 'Failed',
+}
+
+/** "next in line", "#3 in line", or "" when the place in line is not known. */
+export function queueLabel(position: number | null | undefined): string {
+  if (typeof position !== 'number' || !Number.isFinite(position) || position < 1) return ''
+  return position === 1 ? 'next in line' : `#${Math.floor(position)} in line`
+}
+
+/** The words on a lecture's status pill: "Ready", "Processing", "Queued · #3 in line". */
+export function statusLabel(lecture: Pick<Lecture, 'status'> & { queue_position?: number | null }): string {
+  const label = STATUS_LABELS[lecture.status]
+  const place = lecture.status === 'queued' ? queueLabel(lecture.queue_position) : ''
+  return place ? `${label} · ${place}` : label
+}
+
+/** One calm sentence for a lecture that waits in line: nothing is wrong, and nothing needs doing. */
+export function queueSentence(position: number | null | undefined): string {
+  const place = queueLabel(position)
+  if (!place) return 'Waiting in line. It starts by itself as soon as a lecture ahead of it is done.'
+  if (position === 1) return 'Next in line. It starts by itself as soon as one of the lectures being processed is done.'
+  return `Lectures are processed two at a time. This one is ${place} and starts by itself.`
 }
 
 /**
@@ -53,8 +81,11 @@ export function progressLabel(lecture: ProgressFields): string {
   switch (lecture.status) {
     case 'awaiting_upload':
       return 'Waiting for the file'
-    case 'queued':
-      return 'Waiting in line to be processed'
+    case 'queued': {
+      const place = queueLabel(lecture.queue_position)
+      if (!place) return 'Waiting in line to be processed'
+      return `${place.charAt(0).toUpperCase()}${place.slice(1)} to be processed`
+    }
     case 'processing':
       return lecture.slide_count
         ? `Explaining slides: ${lecture.processed_slides} of ${lecture.slide_count} done`
@@ -97,6 +128,33 @@ export const MODE_LABELS: Record<ProcessingMode, string> = {
   multimodal: 'Multimodal',
   text: 'Text only',
   hybrid: 'Hybrid',
+}
+
+const titleCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+
+/** Compares two titles the way a person would: case does not matter and "CH 2" comes before "CH 10". */
+export function compareTitles(a: string, b: string): number {
+  return titleCollator.compare(a, b)
+}
+
+/** Alphabetical by title (see `compareTitles`); lectures with the same title: the older upload first. */
+export function sortByTitle<T extends Pick<Lecture, 'title' | 'created_at'>>(lectures: T[]): T[] {
+  return [...lectures].sort(
+    (a, b) => compareTitles(a.title, b.title) || (a.created_at || '').localeCompare(b.created_at || ''),
+  )
+}
+
+/**
+ * Checks a new lecture title the way the backend does (trimmed, 1 to 200 characters).
+ * Returns the cleaned title, or the message to show.
+ */
+export function cleanLectureTitle(input: string): { title: string; error: null } | { title: null; error: string } {
+  const title = input.replace(/\s+/g, ' ').trim()
+  if (!title) return { title: null, error: 'Give the lecture a title.' }
+  if (title.length > LECTURE_TITLE_MAX) {
+    return { title: null, error: `A title can be at most ${LECTURE_TITLE_MAX} characters long.` }
+  }
+  return { title, error: null }
 }
 
 /** Newest first, by last update. */

@@ -33,9 +33,11 @@ const COPY: Record<StudyTab, { icon: LucideIcon; title: string; text: string }> 
 }
 
 /**
- * Shown on the Study guide, Flashcards, Quiz and Ask tutor tabs until the
- * lecture is ready: what is happening, how far along it is, and what can be
- * done in the meantime. The tab itself stays where it is.
+ * Shown on the Study guide and Ask tutor tabs until the lecture is ready: what
+ * is happening, how far along it is, and what can be done in the meantime.
+ * (Flashcards and quizzes can be asked for early, so those tabs show their own
+ * controls while the lecture waits or is processed. They land here only when
+ * the lecture failed or its upload never arrived.) The tab itself stays where it is.
  */
 export function LectureNotReady({ lecture, tab }: { lecture: Lecture; tab: StudyTab }) {
   const course = (

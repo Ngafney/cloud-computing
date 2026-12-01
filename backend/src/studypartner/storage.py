@@ -8,6 +8,7 @@ Everything the app stores lives in ONE private bucket:
     users/{user_id}/lectures/{lecture_id}/slides/007.json
     users/{user_id}/lectures/{lecture_id}/analysis.json  deck pre-analysis (slide kinds, builds)
     users/{user_id}/lectures/{lecture_id}/study_guide.md
+    users/{user_id}/queue_kick.json                      processing queue: lectures the API started itself, and when
     db/users/{email}.json          sign-in profile (password hash)
     db/config/auth_secret.json     token signing secret
     db/loginfail/{email}.json      failed sign-in counter
@@ -79,6 +80,11 @@ def guide_key(user_id: str, lecture_id: str) -> str:
 
 def analysis_key(user_id: str, lecture_id: str) -> str:
     return lecture_prefix(user_id, lecture_id) + "analysis.json"
+
+
+def queue_kick_key(user_id: str) -> str:
+    """When the API last had to start a waiting lecture itself (lecture_queue.py)."""
+    return f"users/{user_id}/queue_kick.json"
 
 
 def db_user_key(email: str) -> str:
