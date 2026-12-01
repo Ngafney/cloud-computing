@@ -37,6 +37,15 @@ def _float(env: Mapping[str, str], name: str, default: float) -> float:
         return default
 
 
+def _bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    value = _str(env, name, "").lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 @dataclass(frozen=True)
 class Config:
     # --- AWS resources -----------------------------------------------------
@@ -50,7 +59,8 @@ class Config:
     # USD per 1,000 tokens. Verify on https://aws.amazon.com/bedrock/pricing/
     price_input_per_1k_usd: float = 0.00006
     price_output_per_1k_usd: float = 0.00024
-    slide_max_output_tokens: int = 2000
+    slide_max_output_tokens: int = 1500     # a full explanation is about 600-1,000 tokens
+    incremental_max_output_tokens: int = 600  # "what is new" on a build slide: 40-120 words
     guide_max_output_tokens: int = 5000
     temperature: float = 0.2
 
@@ -70,6 +80,25 @@ class Config:
     slide_text_max_chars: int = 6000        # extracted text sent to the model
     guide_input_max_chars: int = 60000      # slide notes sent for the study guide
     hybrid_threshold: int = 2               # complexity score that triggers multimodal
+
+    # --- Slide awareness (slide_analysis.py) --------------------------------
+    # One cheap pass over the deck before any model call. It finds slides that
+    # need no AI explanation (title, section, filler) and "animation builds"
+    # (a slide that repeats the previous one and adds a little). Every rule is
+    # conservative: when in doubt a slide is ordinary "content".
+    slide_analysis_enabled: bool = True     # False = treat every slide as "content"
+    analysis_thumb_px: int = 96             # longest side of the tiny grayscale render
+    analysis_pixel_delta: int = 12          # grey levels (0-255) before a pixel counts as changed
+    title_max_words: int = 40               # first slide: at most this many words
+    section_max_words: int = 12             # heading-only / closing slide: at most this many words
+    agenda_max_words: int = 60              # "Outline" / "Agenda" slide: at most this many words
+    lowcontent_max_drawings: int = 3        # more vector shapes than this may be a diagram
+    lowcontent_max_ink: float = 0.003       # share of pixels a slide may draw besides text and template
+    incremental_min_kept: float = 0.9       # share of the previous slide's words still present
+    incremental_max_added_ratio: float = 0.6   # new words / all words; above this it is a new slide
+    incremental_max_changed: float = 0.35   # share of thumbnail pixels that may differ
+    incremental_min_preserved: float = 0.85    # share of the previous slide's "ink" left untouched
+    incremental_min_change: float = 0.001   # below this the two slides look identical
 
     # --- Reliability --------------------------------------------------------
     bedrock_max_retries: int = 4            # retries after the first attempt
@@ -126,6 +155,8 @@ class Config:
             price_input_per_1k_usd=_float(env, "PRICE_INPUT_PER_1K_USD", d.price_input_per_1k_usd),
             price_output_per_1k_usd=_float(env, "PRICE_OUTPUT_PER_1K_USD", d.price_output_per_1k_usd),
             slide_max_output_tokens=_int(env, "SLIDE_MAX_OUTPUT_TOKENS", d.slide_max_output_tokens),
+            incremental_max_output_tokens=_int(
+                env, "INCREMENTAL_MAX_OUTPUT_TOKENS", d.incremental_max_output_tokens),
             guide_max_output_tokens=_int(env, "GUIDE_MAX_OUTPUT_TOKENS", d.guide_max_output_tokens),
             temperature=_float(env, "MODEL_TEMPERATURE", d.temperature),
             daily_budget_usd=_float(env, "DAILY_BUDGET_USD", d.daily_budget_usd),
@@ -142,6 +173,21 @@ class Config:
             slide_text_max_chars=_int(env, "SLIDE_TEXT_MAX_CHARS", d.slide_text_max_chars),
             guide_input_max_chars=_int(env, "GUIDE_INPUT_MAX_CHARS", d.guide_input_max_chars),
             hybrid_threshold=_int(env, "HYBRID_THRESHOLD", d.hybrid_threshold),
+            slide_analysis_enabled=_bool(env, "SLIDE_ANALYSIS_ENABLED", d.slide_analysis_enabled),
+            analysis_thumb_px=min(256, max(32, _int(env, "ANALYSIS_THUMB_PX", d.analysis_thumb_px))),
+            analysis_pixel_delta=_int(env, "ANALYSIS_PIXEL_DELTA", d.analysis_pixel_delta),
+            title_max_words=_int(env, "TITLE_MAX_WORDS", d.title_max_words),
+            section_max_words=_int(env, "SECTION_MAX_WORDS", d.section_max_words),
+            agenda_max_words=_int(env, "AGENDA_MAX_WORDS", d.agenda_max_words),
+            lowcontent_max_drawings=_int(env, "LOWCONTENT_MAX_DRAWINGS", d.lowcontent_max_drawings),
+            lowcontent_max_ink=_float(env, "LOWCONTENT_MAX_INK", d.lowcontent_max_ink),
+            incremental_min_kept=_float(env, "INCREMENTAL_MIN_KEPT", d.incremental_min_kept),
+            incremental_max_added_ratio=_float(
+                env, "INCREMENTAL_MAX_ADDED_RATIO", d.incremental_max_added_ratio),
+            incremental_max_changed=_float(env, "INCREMENTAL_MAX_CHANGED", d.incremental_max_changed),
+            incremental_min_preserved=_float(
+                env, "INCREMENTAL_MIN_PRESERVED", d.incremental_min_preserved),
+            incremental_min_change=_float(env, "INCREMENTAL_MIN_CHANGE", d.incremental_min_change),
             bedrock_max_retries=_int(env, "BEDROCK_MAX_RETRIES", d.bedrock_max_retries),
             bedrock_read_timeout_s=_int(env, "BEDROCK_READ_TIMEOUT_S", d.bedrock_read_timeout_s),
             json_max_retries=_int(env, "JSON_MAX_RETRIES", d.json_max_retries),

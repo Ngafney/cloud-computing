@@ -14,6 +14,18 @@ from typing import Any, List, Optional
 from .errors import InvalidModelOutput
 
 SLIDE_SOURCES = ("lecture", "supplemental")
+SLIDE_KINDS = ("title", "section", "filler", "content", "incremental")
+PROCESSING_METHODS = ("text", "multimodal", "skipped")
+
+# How many list entries a stored slide may carry. The prompts ask the model for
+# these numbers; this is what makes sure of it. A slide may keep two worked
+# examples when they are on the slide itself, but only one that the AI made up.
+_LIST_LIMITS = {
+    "content": {"definitions": 3, "formulas": 6, "worked_examples": 2, "supplemental_examples": 1,
+                "key_takeaways": 4, "questions": 2},
+    "incremental": {"definitions": 2, "formulas": 3, "worked_examples": 1, "supplemental_examples": 1,
+                    "key_takeaways": 2, "questions": 1},
+}
 
 _MAX_TITLE = 200
 _MAX_EXPLANATION = 20000
@@ -191,7 +203,7 @@ def _split_pair(text: str) -> tuple:
 
 # --- Slide normalisation -----------------------------------------------------
 
-def _definitions(value: Any) -> List[dict]:
+def _definitions(value: Any, max_items: int = 12) -> List[dict]:
     if isinstance(value, dict):
         value = [{"term": k, "definition": v} for k, v in value.items()]
     result = []
@@ -203,7 +215,7 @@ def _definitions(value: Any) -> List[dict]:
             term, definition = _split_pair(_markdown(raw))
         if term and definition:
             result.append({"term": term, "definition": definition})
-    return result[:12]
+    return result[:max_items]
 
 
 def _variables(value: Any) -> List[dict]:
@@ -223,7 +235,7 @@ def _variables(value: Any) -> List[dict]:
     return result[:15]
 
 
-def _formulas(value: Any) -> List[dict]:
+def _formulas(value: Any, max_items: int = 12) -> List[dict]:
     result = []
     for raw in _as_list(value):
         if isinstance(raw, dict):
@@ -235,11 +247,12 @@ def _formulas(value: Any) -> List[dict]:
         latex = strip_math_delimiters(latex)
         if latex:
             result.append({"latex": latex, "meaning": meaning, "variables": variables})
-    return result[:12]
+    return result[:max_items]
 
 
-def _worked_examples(value: Any) -> List[dict]:
+def _worked_examples(value: Any, max_items: int = 5, max_supplemental: int = 5) -> List[dict]:
     result = []
+    supplemental = 0
     for raw in _as_list(value):
         if not isinstance(raw, dict):
             continue
@@ -248,56 +261,91 @@ def _worked_examples(value: Any) -> List[dict]:
         answer = _markdown(_first(raw, "answer", "result", "final_answer"))
         if not problem and not steps:
             continue
-        source = _text(raw.get("source"), 40).lower()
+        # Only claim "lecture" when the model said so; anything else is treated as added material.
+        from_lecture = _text(raw.get("source"), 40).lower() in ("lecture", "slide", "slides")
+        if not from_lecture:
+            supplemental += 1
+            if supplemental > max_supplemental:
+                continue
         result.append({
             "title": _markdown(raw.get("title"), _MAX_TITLE) or "Worked example",
             "problem": problem,
             "steps": steps,
             "answer": answer,
-            # Only claim "lecture" when the model said so; anything else is treated as added material.
-            "source": "lecture" if source in ("lecture", "slide", "slides") else "supplemental",
+            "source": "lecture" if from_lecture else "supplemental",
         })
-    return result[:5]
+    return result[:max_items]
 
 
-def normalise_slide(data: Any, slide_number: int, processing_method: str) -> dict:
+def _method(processing_method: Any) -> str:
+    return processing_method if processing_method in PROCESSING_METHODS else "text"
+
+
+def _kind(slide_kind: Any) -> str:
+    return slide_kind if slide_kind in SLIDE_KINDS else "content"
+
+
+def _builds_on(value: Any, slide_kind: str, slide_number: Any) -> Optional[int]:
+    """The earlier slide an incremental slide builds on; None for every other kind."""
+    if slide_kind != "incremental" or isinstance(value, bool) or not isinstance(value, int):
+        return None
+    try:
+        return value if 1 <= value < int(slide_number) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def normalise_slide(data: Any, slide_number: int, processing_method: str, *,
+                    slide_kind: str = "content", builds_on: Optional[int] = None) -> dict:
     """Turn parsed model output into a valid `Slide`. Raises InvalidModelOutput."""
     if not isinstance(data, dict):
         raise InvalidModelOutput("slide reply is not a JSON object")
     explanation = _markdown(data.get("explanation"), _MAX_EXPLANATION)
     if len(explanation) < _MIN_EXPLANATION:
         raise InvalidModelOutput("slide reply has no usable explanation")
+    slide_kind = _kind(slide_kind)
+    limits = _LIST_LIMITS["incremental" if slide_kind == "incremental" else "content"]
     return {
         "slide_number": int(slide_number),
         "title": _text(data.get("title"), _MAX_TITLE).replace("\n", " ") or f"Slide {slide_number}",
-        "processing_method": "multimodal" if processing_method == "multimodal" else "text",
+        "processing_method": _method(processing_method),
+        "slide_kind": slide_kind,
+        "builds_on": _builds_on(builds_on, slide_kind, slide_number),
         "explanation": explanation,
-        "definitions": _definitions(data.get("definitions")),
-        "formulas": _formulas(data.get("formulas")),
-        "worked_examples": _worked_examples(data.get("worked_examples")),
-        "key_takeaways": _string_list(data.get("key_takeaways"), 10),
-        "questions": _string_list(data.get("questions"), 10),
+        "definitions": _definitions(data.get("definitions"), limits["definitions"]),
+        "formulas": _formulas(data.get("formulas"), limits["formulas"]),
+        "worked_examples": _worked_examples(
+            data.get("worked_examples"), limits["worked_examples"], limits["supplemental_examples"]),
+        "key_takeaways": _string_list(data.get("key_takeaways"), limits["key_takeaways"]),
+        "questions": _string_list(data.get("questions"), limits["questions"]),
         "visual_description": _markdown(data.get("visual_description")),
         "unreadable_notes": _markdown(data.get("unreadable_notes")),
     }
 
 
-def parse_slide(model_text: Any, slide_number: int, processing_method: str) -> dict:
+def parse_slide(model_text: Any, slide_number: int, processing_method: str, *,
+                slide_kind: str = "content", builds_on: Optional[int] = None) -> dict:
     """Model reply (string) -> validated `Slide`."""
     data = extract_json_object(model_text, required_key="explanation")
-    return normalise_slide(data, slide_number, processing_method)
+    return normalise_slide(data, slide_number, processing_method, slide_kind=slide_kind, builds_on=builds_on)
 
 
-def notice_slide(slide_number: int, processing_method: str, explanation: str, note: str) -> dict:
-    """A slide that carries an honest notice instead of an AI explanation.
+def notice_slide(slide_number: int, processing_method: str, explanation: str, note: str, *,
+                 title: Optional[str] = None, slide_kind: str = "content",
+                 builds_on: Optional[int] = None) -> dict:
+    """A slide that carries a fixed note instead of an AI explanation.
 
-    Used when there is nothing to explain (no extractable text in text-only
-    mode) or when the model's reply stayed unusable after the bounded retries.
+    Used when there is nothing to explain (a title, section or filler slide, a
+    build that adds nothing readable, no extractable text in text-only mode)
+    or when the model's reply stayed unusable after the bounded retries.
     """
+    slide_kind = _kind(slide_kind)
     return {
         "slide_number": int(slide_number),
-        "title": f"Slide {slide_number}",
-        "processing_method": "multimodal" if processing_method == "multimodal" else "text",
+        "title": _text(title, _MAX_TITLE).replace("\n", " ") or f"Slide {slide_number}",
+        "processing_method": _method(processing_method),
+        "slide_kind": slide_kind,
+        "builds_on": _builds_on(builds_on, slide_kind, slide_number),
         "explanation": explanation,
         "definitions": [],
         "formulas": [],
@@ -307,6 +355,21 @@ def notice_slide(slide_number: int, processing_method: str, explanation: str, no
         "visual_description": "",
         "unreadable_notes": note,
     }
+
+
+def with_slide_defaults(slide: Any) -> Any:
+    """Fill in the fields that slides stored by an earlier version do not have.
+
+    `slide_kind` and `builds_on` were added later; an old slide is an ordinary
+    "content" slide that builds on nothing. Anything unexpected is repaired the
+    same way, so the frontend can rely on the `Slide` shape of docs/API.md.
+    """
+    if not isinstance(slide, dict):
+        return slide
+    kind = _kind(slide.get("slide_kind"))
+    slide["slide_kind"] = kind
+    slide["builds_on"] = _builds_on(slide.get("builds_on"), kind, slide.get("slide_number"))
+    return slide
 
 
 # --- Study guide -------------------------------------------------------------

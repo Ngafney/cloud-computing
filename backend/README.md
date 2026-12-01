@@ -67,6 +67,7 @@ backend/
     prompts.py                    system prompts and untrusted-content markers
     validation.py                 turns the model's reply into the Slide shape, or rejects it
     pdf.py                        PyMuPDF: validate, extract text, render, complexity heuristic
+    slide_analysis.py             one look at the whole deck: title / section / filler slides and builds
     invoker.py                    "run the next step" (async Lambda invoke)
   tests/                          offline tests (no AWS needed)
 web/app.py                        static file server for the built frontend
@@ -85,7 +86,7 @@ python -m venv .venv
 .venv/Scripts/python -m pytest
 ```
 
-About 300 tests, 20 seconds. AWS is replaced by small in-memory fakes (`tests/fakes.py`):
+About 380 tests, 35 seconds. AWS is replaced by small in-memory fakes (`tests/fakes.py`):
 an S3 that understands ETags and conditional writes, a Bedrock that returns scripted
 answers, and a Lambda client that records invocations. `test_s3_with_moto.py` repeats the
 key S3 checks against the `moto` library (skipped if moto is not installed).
@@ -107,13 +108,14 @@ Use a shorter path (or `subst S: <repo folder>` and work from `S:`).
    The SHA-256 of the file is compared with the user's earlier **completed** lectures:
    same file, same mode and same model means the slides and guide are **copied** and the
    lecture completes at zero AI cost (`metrics.deduplicated_from`).
-   Otherwise the status becomes `processing` and the first batch is sent.
-3. **Batch.** For each slide that is not yet in S3: choose the method (below), call
-   Bedrock, validate the JSON, write `slides/007.json`, update progress. Then send the
-   next batch, or `finalize`.
+   Otherwise the deck is looked at once (see "Slide awareness" below), the result is
+   stored as `analysis.json`, the status becomes `processing` and the first batch is sent.
+3. **Batch.** For each slide that is not yet in S3: look up its kind in `analysis.json`,
+   choose the method (below), call Bedrock unless the slide needs no AI, validate the
+   JSON, write `slides/007.json`, update progress. Then send the next batch, or `finalize`.
 4. **Finalize.** Checks that every slide exists (if not, goes back and fills the gap),
-   sends compact notes of all slides to the model, writes `study_guide.md` and sets
-   `completed` with `completed_at` and `processing_ms`.
+   sends compact notes of the slides to the model (filler left out, builds collapsed),
+   writes `study_guide.md` and sets `completed` with `completed_at` and `processing_ms`.
 
 Method per slide:
 
@@ -125,6 +127,57 @@ Method per slide:
 
 The hybrid heuristic is deliberately simple and must be judged with the experiment in
 SPEC §13. The score and reasons are logged for every slide.
+
+### Slide awareness
+
+Students told us three things: title and "Questions?" slides got long explanations,
+explanations were too long in general, and "animation builds" (the same slide shown
+again with one more bullet) were explained from scratch every time. So before any
+model call, `slide_analysis.analyse_deck` gives every slide a kind:
+
+| Kind | How it is recognised | What happens |
+|---|---|---|
+| `title` | the first slide, at most 40 words, heading not at the very top, no bullets, sentences, math, picture or diagram | a fixed one-line note, **no model call** |
+| `section` | at most 12 words in at most 3 short lines, and nothing else on the slide | the same |
+| `filler` | "Questions?", "Thank you", "Q&A" and the like; an "Outline" or "Agenda" slide with short entries; a blank page | the same |
+| `incremental` | the previous slide's heading and at least 90 % of its words are still there, something was added, and the tiny pictures of the two pages are mostly the same | a short "what is new" explanation. The model gets the earlier slide's **title and key takeaways** (not its text), the added text and, in multimodal or hybrid mode, the image |
+| `content` | everything else, and everything the rules are not sure about | the full explanation, with a tightened prompt |
+
+How the check works, and why it is cheap:
+
+- **Text.** Lines with their font size and position (PyMuPDF). Page numbers, and lines
+  that repeat in the top or bottom margin of most pages (headers, footers), are ignored.
+- **A tiny picture.** Every page is rendered once as a 96-pixel grayscale image. Two
+  consecutive pages are compared pixel by pixel. That catches builds that only add a
+  drawn shape, a highlight or a picture, and it stops two slides that merely share words
+  from being taken for a build. The same pictures show whether a slide draws anything of
+  its own besides its text and the deck's template (a diagram, a sketch).
+- **Conservative.** A wrong "skip" costs the student an explanation, so anything with a
+  picture, a diagram, a formula, bullets or a full sentence stays `content`, and so does
+  a page that cannot be read. If the analysis itself fails, every slide is `content`.
+- **Cost.** About 0.2 s for 50 slides and no AI call. The result is stored once
+  (`analysis.json`, a few kB) and read by every later batch.
+
+Also part of this change:
+
+- **Focused explanations.** The slide prompt asks for about 80-250 words in proportion to
+  the slide, at most 3 definitions, only formulas that are on the slide, at most 1 AI-made
+  example, 2-4 takeaways and 1-2 questions. `validation.py` enforces these sizes whatever
+  the model returns. The output limit went from 2,000 to 1,500 tokens (600 for a build).
+- **Study guide.** Title and filler slides are left out and a build chain becomes one
+  note ("Slides 8-10"), so the guide's input is smaller and does not repeat itself.
+- **Deduplication.** `prompts.PROCESSING_VERSION` is stored on every lecture and is part
+  of the duplicate check, so a file that was processed with the old prompts is processed
+  again when it is uploaded again. Lectures that already exist are left as they are.
+  Bump the constant whenever a prompt or these rules change what gets stored.
+- **Metrics.** `skipped_slides` and `incremental_slides` are counted per lecture, and
+  every `slide_processed` log line carries `slide_kind` (and `builds_on` for a build).
+
+Wrong guesses to watch for in the experiment (SPEC §13): a slide with only a heading and
+one short line without punctuation in the middle of the page is taken for a section
+divider; an unlabelled sketch that is too faint or too thin to show at 96 pixels could be
+missed; two different slides with the same heading and at least 90 % of the same words
+are taken for a build. `SLIDE_ANALYSIS_ENABLED=false` switches the whole feature off.
 
 Safety nets:
 
@@ -180,6 +233,26 @@ Set through `template.yaml` parameters (override with `sam deploy --parameter-ov
 
 More knobs with sensible defaults live in `config.py` (output token limits, retry counts,
 two lectures processed at once per user, hybrid threshold, token lifetime, lockout).
+
+Slide awareness has its own knobs there. They are environment variables without a
+template parameter, so the defaults apply unless the owner adds them to the function:
+
+| Environment variable | Default | Meaning |
+|---|---|---|
+| `SLIDE_ANALYSIS_ENABLED` | `true` | `false` treats every slide as `content` (the old behaviour) |
+| `SLIDE_MAX_OUTPUT_TOKENS` | `1500` | output limit for a full explanation |
+| `INCREMENTAL_MAX_OUTPUT_TOKENS` | `600` | output limit for a "what is new" explanation |
+| `TITLE_MAX_WORDS` | `40` | a first slide with more words is not a title slide |
+| `SECTION_MAX_WORDS` | `12` | a slide with more words is not a section divider or a closing slide |
+| `AGENDA_MAX_WORDS` | `60` | an "Outline" slide with more words is explained normally |
+| `LOWCONTENT_MAX_DRAWINGS` | `3` | more vector shapes than this (beyond what every page has) may be a diagram |
+| `LOWCONTENT_MAX_INK` | `0.003` | share of the tiny picture a slide may draw besides text, thin lines and the template |
+| `INCREMENTAL_MIN_KEPT` | `0.9` | share of the previous slide's words that must still be there |
+| `INCREMENTAL_MAX_ADDED_RATIO` | `0.6` | if more than this share of the words is new, it is a new slide |
+| `INCREMENTAL_MAX_CHANGED` | `0.35` | share of the tiny picture that may differ from the previous slide |
+| `INCREMENTAL_MIN_PRESERVED` | `0.85` | share of the previous slide's ink that must be untouched when the two slides share fewer than 8 words (so two sketches under one heading are not a build) |
+| `INCREMENTAL_MIN_CHANGE` | `0.001` | below this the two slides look identical (a repeated slide) |
+| `ANALYSIS_THUMB_PX`, `ANALYSIS_PIXEL_DELTA` | `96`, `12` | size of the tiny picture, and how many grey levels count as "changed" |
 
 **CORS is `*` on purpose.** Sign-in uses bearer tokens, not cookies, so another website
 cannot use a visitor's session, and uploads need a presigned URL. A fixed origin would
@@ -272,4 +345,7 @@ deployment packages; delete it too when the project is over.
   notes (`GUIDE_INPUT_MAX_CHARS`), and a guide that hits the output limit says so at its end.
 - Processing the same file again in the same mode is deduplicated. For repeated timing
   runs in the experiment, delete the earlier lecture first.
+- Slide awareness is a set of heuristics (see "Slide awareness"). They were tested on
+  generated PDFs, not yet on a wide range of real decks. `slide_kind` is logged for
+  every slide so that wrong guesses can be found and the thresholds tuned.
 - `sam build` creates a `.aws-sam/` folder at the repo root. It should be in `.gitignore`.

@@ -4,7 +4,9 @@ It is invoked asynchronously in three ways (see docs in backend/README.md):
 
   start     S3 "object created" event for .../original.pdf
             validate the PDF, reuse earlier results if it is a duplicate,
-            otherwise mark the lecture `processing` and send the first batch.
+            otherwise look at the whole deck once (which slides are titles,
+            section dividers, filler or animation builds: slide_analysis.py),
+            mark the lecture `processing` and send the first batch.
   batch     {"type": "batch", "user_id", "lecture_id", "start"}
             explain a few slides, then send the next batch (or finalize).
   finalize  {"type": "finalize", "user_id", "lecture_id"}
@@ -23,6 +25,7 @@ from urllib.parse import unquote_plus
 
 from .. import generation
 from .. import pdf as pdf_tools
+from .. import prompts, slide_analysis
 from .. import storage as keys
 from ..bedrock import BedrockClient
 from ..config import Config
@@ -37,6 +40,8 @@ RETRIES_MESSAGE = (
 )
 MISSING_PDF_MESSAGE = "The uploaded PDF could not be found. Please upload it again."
 _UNFINISHED = ("awaiting_upload", "queued", "processing", "generating_study_guide")
+# Which `metrics` counter a slide adds to, by its `processing_method`.
+_METHOD_COUNTERS = {"multimodal": "multimodal_slides", "skipped": "skipped_slides", "text": "text_slides"}
 
 
 class Processor:
@@ -195,12 +200,20 @@ class Processor:
         if data is None:
             raise ProcessingError(MISSING_PDF_MESSAGE, reason="pdf_missing")
         document = pdf_tools.validate_pdf(data, self.cfg.max_pdf_bytes, self.cfg.max_slides_per_pdf)
+        try:
+            return self._start_with_document(lecture, document, data, first_batch)
+        finally:
+            document.close()
+
+    def _start_with_document(self, lecture: dict, document: Any, data: bytes,
+                             first_batch: dict) -> Optional[dict]:
+        user_id, lecture_id = lecture["user_id"], lecture["lecture_id"]
         slide_count = document.page_count
-        document.close()
         file_hash = pdf_tools.sha256_hex(data)
         mode = lecture.get("processing_mode") or self.cfg.default_processing_mode
         model_label = self.cfg.model_label(mode)
         started_at = lecture.get("started_at") or now_iso()
+        version = self._processing_version()
 
         source = self._find_duplicate(lecture, file_hash, mode, model_label, slide_count)
         if source is not None and self._copy_results(source, lecture, slide_count):
@@ -209,8 +222,8 @@ class Processor:
 
             def as_copy(doc: dict) -> None:
                 metrics = doc.setdefault("metrics", {})
-                metrics["text_slides"] = int(source_metrics.get("text_slides") or 0)
-                metrics["multimodal_slides"] = int(source_metrics.get("multimodal_slides") or 0)
+                for counter in ("text_slides", "multimodal_slides", "skipped_slides", "incremental_slides"):
+                    metrics[counter] = int(source_metrics.get(counter) or 0)
                 metrics["model_id"] = model_label
                 metrics["deduplicated_from"] = source["lecture_id"]
                 metrics["processing_ms"] = ms_between(started_at, completed_at)
@@ -219,7 +232,7 @@ class Processor:
                 user_id, lecture_id,
                 {"status": "completed", "slide_count": slide_count, "processed_slides": slide_count,
                  "file_hash": file_hash, "started_at": started_at, "completed_at": completed_at,
-                 "error_message": None,
+                 "error_message": None, "processing_version": version,
                  "guide_generated_at": source.get("guide_generated_at") or completed_at,
                  "guide_model_id": source.get("guide_model_id") or self.cfg.text_model_id},
                 expected_status=("awaiting_upload", "queued", "processing"), mutate=as_copy,
@@ -228,20 +241,52 @@ class Processor:
                 self._log_job("lecture_completed", saved, deduplicated=True)
             return None
 
+        # One cheap look at the whole deck before any model call. Later batches read the result.
+        analysis = self._analyse(user_id, lecture_id, document, slide_count)
+
         def set_model(doc: dict) -> None:
             doc.setdefault("metrics", {})["model_id"] = model_label
 
         saved = self.repo.update_lecture(
             user_id, lecture_id,
             {"status": "processing", "slide_count": slide_count, "file_hash": file_hash,
-             "started_at": started_at, "error_message": None},
+             "started_at": started_at, "error_message": None, "processing_version": version},
             expected_status=("awaiting_upload", "queued", "processing"), mutate=set_model,
         )
         if saved is None:
+            if self.repo.get_lecture(user_id, lecture_id) is None:   # deleted meanwhile: leave nothing behind
+                self.storage.delete(keys.analysis_key(user_id, lecture_id))
             return None
+        kinds = [entry.get("slide_kind") for entry in analysis["slides"]]
         log_event("lecture_started", lecture_id=lecture_id, slides=slide_count, processing_mode=mode,
-                  model_id=model_label, pdf_bytes=len(data))
+                  model_id=model_label, pdf_bytes=len(data),
+                  **{f"{kind}_kind": kinds.count(kind) for kind in slide_analysis.SLIDE_KINDS})
         return first_batch
+
+    def _processing_version(self) -> str:
+        """Part of the deduplication key: results made with other prompts or rules are not reused."""
+        if self.cfg.slide_analysis_enabled:
+            return prompts.PROCESSING_VERSION
+        return f"{prompts.PROCESSING_VERSION}-no-analysis"
+
+    # --- deck pre-analysis ---------------------------------------------------
+    def _analyse(self, user_id: str, lecture_id: str, document: Any, slide_count: int) -> dict:
+        """Classify every slide and store the result as analysis.json. Never fails the lecture."""
+        try:
+            analysis = slide_analysis.analyse_deck(document, self.cfg)
+        except Exception as exc:    # a heuristic must not cost a lecture: treat every slide as content
+            log_event("slide_analysis_failed", lecture_id=lecture_id, error=type(exc).__name__,
+                      where=where_it_failed(exc))
+            analysis = slide_analysis.default_analysis(slide_count)
+        self.storage.put_json(keys.analysis_key(user_id, lecture_id), analysis)
+        return analysis
+
+    def _load_analysis(self, user_id: str, lecture_id: str, document: Any, slide_count: int) -> dict:
+        """The stored analysis; made now if it is missing (a lecture started by an older version)."""
+        found = self.storage.get_json(keys.analysis_key(user_id, lecture_id))
+        if found is not None and slide_analysis.is_usable(found[0], slide_count):
+            return found[0]
+        return self._analyse(user_id, lecture_id, document, slide_count)
 
     def _find_duplicate(self, lecture: dict, file_hash: str, mode: str, model_label: str,
                         slide_count: int) -> Optional[dict]:
@@ -253,6 +298,7 @@ class Processor:
             and other.get("file_hash") == file_hash
             and other.get("processing_mode") == mode
             and (other.get("metrics") or {}).get("model_id") == model_label
+            and other.get("processing_version") == self._processing_version()
             and other.get("slide_count") == slide_count
         ]
         matches.sort(key=lambda other: other.get("completed_at") or "", reverse=True)
@@ -295,6 +341,17 @@ class Processor:
                     "The uploaded PDF changed while it was being processed. Please upload it again.",
                     reason="pdf_changed",
                 )
+            analysis = self._load_analysis(user_id, lecture_id, document, slide_count)
+            recent: Dict[int, dict] = {}        # slides of this batch, so a build finds its predecessor
+
+            def stored_slide(slide_number: int) -> Optional[dict]:
+                if slide_number not in recent:
+                    found = self.storage.get_json(keys.slide_key(user_id, lecture_id, slide_number))
+                    if found is None:
+                        return None
+                    recent[slide_number] = found[0]
+                return recent[slide_number]
+
             while number <= end:
                 if number in done:
                     number += 1
@@ -302,20 +359,29 @@ class Processor:
                 # Not enough time left for another model call: hand the rest over.
                 if processed_here and self._remaining_ms(context) < self.cfg.min_remaining_ms:
                     break
+                info = slide_analysis.entry_for(analysis, number)
+                build_chain = None
+                if info.get("slide_kind") == "incremental":
+                    # Slides are explained in order, so the slide this one builds on is already stored.
+                    build_chain = generation.load_build_chain(stored_slide, info.get("builds_on"))
                 slide, stats = generation.explain_slide(
                     self.bedrock, self.cfg, page=document[number - 1], slide_number=number,
                     total_slides=slide_count, lecture_title=lecture.get("title") or "",
                     processing_mode=mode, user_id=user_id, lecture_id=lecture_id,
-                    deadline=self._deadline(context),
+                    deadline=self._deadline(context), info=info, build_chain=build_chain,
                 )
                 self.storage.put_json(keys.slide_key(user_id, lecture_id, number), slide)
+                recent[number] = slide
                 done.add(number)
                 processed_here += 1
-                counter = "multimodal_slides" if slide["processing_method"] == "multimodal" else "text_slides"
+                counters = [_METHOD_COUNTERS.get(slide["processing_method"], "text_slides")]
+                if slide.get("slide_kind") == "incremental":
+                    counters.append("incremental_slides")
 
-                def count(doc: dict, counter: str = counter) -> None:
+                def count(doc: dict, counters: List[str] = counters) -> None:
                     metrics = doc.setdefault("metrics", {})
-                    metrics[counter] = int(metrics.get(counter) or 0) + 1
+                    for counter in counters:
+                        metrics[counter] = int(metrics.get(counter) or 0) + 1
 
                 saved = self.repo.update_lecture(
                     user_id, lecture_id, {"processed_slides": len(done)}, mutate=count)
@@ -375,12 +441,16 @@ class Processor:
             log_event("study_guide_written", lecture_id=lecture_id, chars=len(markdown), **stats)
 
         multimodal = sum(1 for slide in slides if slide.get("processing_method") == "multimodal")
+        skipped = sum(1 for slide in slides if slide.get("processing_method") == "skipped")
+        incremental = sum(1 for slide in slides if slide.get("slide_kind") == "incremental")
         completed_at = now_iso()
 
         def finish(doc: dict) -> None:
             metrics = doc.setdefault("metrics", {})
             metrics["multimodal_slides"] = multimodal
-            metrics["text_slides"] = slide_count - multimodal
+            metrics["skipped_slides"] = skipped
+            metrics["text_slides"] = slide_count - multimodal - skipped
+            metrics["incremental_slides"] = incremental
             metrics["processing_ms"] = ms_between(doc.get("started_at"), completed_at)
 
         saved = self.repo.update_lecture(

@@ -24,6 +24,8 @@ def empty_metrics(model_id: str) -> dict:
     return {
         "text_slides": 0,
         "multimodal_slides": 0,
+        "skipped_slides": 0,        # title / section / filler slides: a fixed note, no model call
+        "incremental_slides": 0,    # animation builds: only what is new was explained
         "input_tokens": 0,
         "output_tokens": 0,
         "model_invocations": 0,

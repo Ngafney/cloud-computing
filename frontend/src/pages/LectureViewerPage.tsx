@@ -244,6 +244,7 @@ export default function LectureViewerPage() {
               readySlides={readySlides}
               processing={processing}
               slideTitle={slide?.title}
+              slides={slideByNumber}
             />
           </section>
           <section
@@ -258,6 +259,7 @@ export default function LectureViewerPage() {
               loading={slidesQuery.isLoading}
               error={slidesQuery.isError ? errorMessage(slidesQuery.error) : null}
               onRetry={() => slidesQuery.refetch()}
+              onGoToSlide={goToPage}
             />
           </section>
         </div>

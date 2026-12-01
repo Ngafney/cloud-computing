@@ -8,8 +8,8 @@ from studypartner import validation
 from studypartner.errors import InvalidModelOutput
 
 SLIDE_KEYS = {
-    "slide_number", "title", "processing_method", "explanation", "definitions", "formulas",
-    "worked_examples", "key_takeaways", "questions", "visual_description", "unreadable_notes",
+    "slide_number", "title", "processing_method", "slide_kind", "builds_on", "explanation", "definitions",
+    "formulas", "worked_examples", "key_takeaways", "questions", "visual_description", "unreadable_notes",
 }
 
 

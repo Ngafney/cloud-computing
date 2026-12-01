@@ -47,12 +47,18 @@ type LectureMetrics = {
   processing_ms: number | null;    // started → completed
   model_id: string;
   deduplicated_from: string | null; // lecture_id the results were copied from, if any
+  skipped_slides: number;          // title / section / filler slides: a fixed note, no AI call
+  incremental_slides: number;      // "build" slides: only what is new was explained
 };
+
+type SlideKind = "title" | "section" | "filler" | "content" | "incremental";
 
 type Slide = {
   slide_number: number;            // 1-based, the PDF page number
   title: string;
-  processing_method: "text" | "multimodal";
+  processing_method: "text" | "multimodal" | "skipped";  // "skipped" = no AI call was needed
+  slide_kind: SlideKind;           // what the slide is (see "Slide kinds" below)
+  builds_on: number | null;        // incremental only: the slide_number this slide adds to
   explanation: string;             // Markdown + LaTeX ($...$ inline, $$...$$ block)
   definitions: { term: string; definition: string }[];
   formulas: { latex: string; meaning: string; variables: { symbol: string; meaning: string }[] }[];
@@ -63,6 +69,21 @@ type Slide = {
   unreadable_notes: string;        // "" unless part of the slide was ambiguous or unreadable
 };
 ```
+
+### Slide kinds
+Before any AI call the backend looks at the whole deck once and gives every slide a `slide_kind`:
+
+| `slide_kind` | What it is | What the student gets |
+|---|---|---|
+| `content` | an ordinary slide, and every slide the backend is not sure about | the full explanation: about 80-250 words, at most 3 definitions, only formulas that are on the slide, at most 1 AI-made worked example, 2-4 takeaways, 1-2 questions |
+| `incremental` | an "animation build": the previous slide again with something added | a short explanation (about 40-120 words) of **only what is new**. `builds_on` is the slide it adds to; in a chain 8 → 9 → 10 each slide points to the one right before it. The lists are usually empty |
+| `title` | the first slide, when it only has a title, names, a date | one or two fixed sentences, empty lists, `processing_method: "skipped"` |
+| `section` | a short heading and nothing else | the same; `title` is `"Section: <heading>"` |
+| `filler` | "Questions?", "Thank you", an agenda or outline, a blank page | the same |
+
+- `title`, `section` and `filler` slides are written by the backend itself, not by the AI. An `incremental` slide is `"skipped"` too when it adds nothing the backend can read: an exact repeat, or a purely visual change in text-only mode.
+- **Old lectures:** slides stored before these fields existed are returned with `slide_kind: "content"` and `builds_on: null`, and the frontend treats a missing field the same way. `skipped_slides` and `incremental_slides` are `0` for them.
+- The study guide leaves out title and filler slides and treats a build chain as one slide, cited as "(Slides 8-10)".
 
 ## Endpoints
 
@@ -106,6 +127,7 @@ users/{user_id}/courses/{course_id}.json             a course
 users/{user_id}/lectures/{lecture_id}/lecture.json   lecture record + metrics
 users/{user_id}/lectures/{lecture_id}/original.pdf   the upload
 users/{user_id}/lectures/{lecture_id}/slides/007.json (a Slide; processed_slides = number of these)
+users/{user_id}/lectures/{lecture_id}/analysis.json  slide kinds and builds, made once when processing starts
 users/{user_id}/lectures/{lecture_id}/study_guide.md
 db/users/{email}.json          sign-in profile (password hash)
 db/config/auth_secret.json     token signing secret

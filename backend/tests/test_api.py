@@ -20,6 +20,7 @@ LECTURE_KEYS = {
 METRIC_KEYS = {
     "text_slides", "multimodal_slides", "input_tokens", "output_tokens", "model_invocations",
     "inference_ms", "retries", "estimated_cost_usd", "processing_ms", "model_id", "deduplicated_from",
+    "skipped_slides", "incremental_slides",
 }
 MB = 1024 * 1024
 

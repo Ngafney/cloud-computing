@@ -36,6 +36,10 @@ export type LectureMetrics = {
   model_id: string
   /** lecture_id the results were copied from, if any */
   deduplicated_from: string | null
+  /** title / section / filler slides that got a fixed note instead of an AI call (0 or absent on older data) */
+  skipped_slides?: number
+  /** "build" slides where only what is new was explained (0 or absent on older data) */
+  incremental_slides?: number
 }
 
 export type Lecture = {
@@ -73,11 +77,22 @@ export type WorkedExample = {
   source: 'lecture' | 'supplemental'
 }
 
+/**
+ * What a slide is. "incremental" is an animation build: the previous slide again with
+ * something added. Title, section and filler slides carry a one-line note, not a full explanation.
+ */
+export type SlideKind = 'title' | 'section' | 'filler' | 'content' | 'incremental'
+
 export type Slide = {
   /** 1-based, the PDF page number */
   slide_number: number
   title: string
-  processing_method: 'text' | 'multimodal'
+  /** "skipped": no AI call was needed, the backend wrote a short fixed note */
+  processing_method: 'text' | 'multimodal' | 'skipped'
+  /** Missing on slides stored before this field existed: treat that as "content". */
+  slide_kind?: SlideKind
+  /** Incremental slides only: the slide_number this slide adds to. */
+  builds_on?: number | null
   /** Markdown + LaTeX ($...$ inline, $$...$$ block) */
   explanation: string
   definitions: SlideDefinition[]

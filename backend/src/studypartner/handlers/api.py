@@ -24,6 +24,7 @@ from ..errors import (ApiError, BadRequest, LimitReached, MethodNotAllowed, NotF
 from ..repo import S3Repo, empty_metrics
 from ..storage import S3Storage
 from ..util import error_code, is_valid_id, log_event, new_id, now_iso, where_it_failed
+from ..validation import with_slide_defaults
 
 ACTIVE_STATUSES = ("queued", "processing", "generating_study_guide")
 STALE_MESSAGE = (
@@ -33,6 +34,7 @@ METRIC_COLUMNS = [
     "lecture_id", "title", "status", "processing_mode", "slide_count",
     "text_slides", "multimodal_slides", "input_tokens", "output_tokens", "model_invocations",
     "inference_ms", "retries", "estimated_cost_usd", "processing_ms", "model_id", "deduplicated_from",
+    "skipped_slides", "incremental_slides",
 ]
 _ID = r"([A-Za-z0-9-]{1,64})"
 _MAX_BODY_BYTES = 64 * 1024
@@ -94,6 +96,8 @@ def metrics_view(metrics: Optional[dict]) -> dict:
         "processing_ms": int(processing_ms) if processing_ms is not None else None,
         "model_id": str(metrics.get("model_id") or ""),
         "deduplicated_from": metrics.get("deduplicated_from"),
+        "skipped_slides": int(metrics.get("skipped_slides") or 0),
+        "incremental_slides": int(metrics.get("incremental_slides") or 0),
     }
 
 
@@ -430,7 +434,8 @@ class Api:
             key for key in self.storage.list_keys(keys.slides_prefix(identity["user_id"], lecture_id))
             if keys.slide_number_from_key(key) is not None
         )
-        slides = [s for s in self.storage.get_json_many(slide_keys) if isinstance(s, dict)]
+        # with_slide_defaults: slides stored before `slide_kind` / `builds_on` existed still load.
+        slides = [with_slide_defaults(s) for s in self.storage.get_json_many(slide_keys) if isinstance(s, dict)]
         slides.sort(key=lambda s: s.get("slide_number") or 0)
         return _json(200, {"slides": slides})
 
@@ -441,7 +446,7 @@ class Api:
             found = self.storage.get_json(keys.slide_key(identity["user_id"], lecture_id, int(number)))
         if found is None:
             raise NotFound("This slide has not been processed yet.", code="slide_not_ready")
-        return _json(200, found[0])
+        return _json(200, with_slide_defaults(found[0]))
 
     def get_study_guide(self, identity: dict, event: dict, lecture_id: str) -> dict:
         lecture = self._owned_lecture(identity, lecture_id)

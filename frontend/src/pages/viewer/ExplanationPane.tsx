@@ -1,12 +1,17 @@
 import {
   BookMarked,
   CircleHelp,
+  CornerUpLeft,
   Eye,
+  Layers,
   ListChecks,
   Loader2,
+  Milestone,
   NotebookText,
   PencilLine,
+  Presentation,
   Sigma,
+  StickyNote,
   type LucideIcon,
 } from 'lucide-react'
 import type { ReactNode } from 'react'
@@ -16,6 +21,7 @@ import { Formula, Markdown } from '@/components/Markdown'
 import { Button } from '@/components/ui/button'
 import { Badge, Callout, Skeleton, SkeletonText } from '@/components/ui/primitives'
 import { isActiveStatus } from '@/lib/lecture'
+import { buildsOnOf, isLowContentKind, LOW_CONTENT_LABELS, slideKindOf } from './slideKind'
 
 type ExplanationPaneProps = {
   lecture: Lecture
@@ -25,6 +31,63 @@ type ExplanationPaneProps = {
   loading: boolean
   error: string | null
   onRetry: () => void
+  /** Jump to another slide. Used by "Builds on slide N". */
+  onGoToSlide?: (slideNumber: number) => void
+}
+
+const LOW_CONTENT_ICONS: Record<'title' | 'section' | 'filler', LucideIcon> = {
+  title: Presentation,
+  section: Milestone,
+  filler: StickyNote,
+}
+
+/**
+ * Title, section and filler slides have nothing to teach, so they get one small
+ * card (a label and one line) and not the full layout with empty sections.
+ */
+function LowContentCard({ slide, kind }: { slide: Slide; kind: 'title' | 'section' | 'filler' }) {
+  const Icon = LOW_CONTENT_ICONS[kind]
+  return (
+    <div className="mt-3 rounded-xl border border-border bg-surface px-4 py-3.5">
+      <p className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+        <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+        {LOW_CONTENT_LABELS[kind]}
+      </p>
+      <h2 className="sr-only">{slide.title}</h2>
+      <Markdown compact className="mt-1.5">
+        {slide.explanation || slide.title}
+      </Markdown>
+    </div>
+  )
+}
+
+/** Shown above the short explanation of a "build" slide: what it adds to, and a way back. */
+function BuildsOnBanner({ buildsOn, onGoToSlide }: { buildsOn: number; onGoToSlide?: (n: number) => void }) {
+  return (
+    <div
+      role="note"
+      className="mb-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-lg border border-border bg-muted/50 px-3.5 py-2"
+    >
+      <p className="flex min-w-0 items-center gap-2 text-[13px] text-muted-foreground">
+        <Layers className="h-4 w-4 shrink-0" aria-hidden="true" />
+        <span>
+          <span className="font-medium text-foreground">Builds on slide {buildsOn}</span> – what’s new
+        </span>
+      </p>
+      {onGoToSlide && (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="-mr-1.5 h-7 px-2"
+          onClick={() => onGoToSlide(buildsOn)}
+          title={`Go back to slide ${buildsOn}, which this slide adds to`}
+        >
+          <CornerUpLeft className="h-3.5 w-3.5" aria-hidden="true" />
+          Go to slide {buildsOn}
+        </Button>
+      )}
+    </div>
+  )
 }
 
 function Section({ icon: Icon, title, children }: { icon: LucideIcon; title: string; children: ReactNode }) {
@@ -229,14 +292,38 @@ function SlideExplanation({ slide }: { slide: Slide }) {
 }
 
 /** The right half of the viewer: everything the AI wrote about the current slide. */
-export function ExplanationPane({ lecture, pageNumber, slide, loading, error, onRetry }: ExplanationPaneProps) {
+export function ExplanationPane({
+  lecture,
+  pageNumber,
+  slide,
+  loading,
+  error,
+  onRetry,
+  onGoToSlide,
+}: ExplanationPaneProps) {
   const processing = isActiveStatus(lecture.status)
+  const kind = slideKindOf(slide)
+  const buildsOn = buildsOnOf(slide)
+  // "skipped": the backend wrote a short fixed note itself, no AI was involved.
+  const writtenByAi = !!slide && slide.processing_method !== 'skipped'
+
+  if (slide && isLowContentKind(kind)) {
+    return (
+      <div className="mx-auto w-full max-w-3xl px-5 py-6 sm:px-8">
+        <p className="text-[13px] font-medium text-muted-foreground">Slide {pageNumber}</p>
+        <LowContentCard slide={slide} kind={kind} />
+        <p className="mt-4 text-xs text-subtle-foreground">
+          There is nothing to explain on this slide, so no AI explanation was written for it.
+        </p>
+      </div>
+    )
+  }
 
   return (
     <div className="mx-auto w-full max-w-3xl px-5 py-6 sm:px-8">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
         <p className="text-[13px] font-medium text-muted-foreground">Slide {pageNumber}</p>
-        {slide && (
+        {slide && writtenByAi && (
           <Badge title="How this slide was read by the AI">
             {slide.processing_method === 'multimodal' ? 'Read as image + text' : 'Read as text only'}
           </Badge>
@@ -248,7 +335,10 @@ export function ExplanationPane({ lecture, pageNumber, slide, loading, error, on
 
       <div className="mt-5">
         {slide ? (
-          <SlideExplanation slide={slide} />
+          <>
+            {buildsOn !== null && <BuildsOnBanner buildsOn={buildsOn} onGoToSlide={onGoToSlide} />}
+            <SlideExplanation slide={slide} />
+          </>
         ) : loading ? (
           <div aria-busy="true" aria-label="Loading explanation">
             <SkeletonText lines={5} />
@@ -293,7 +383,7 @@ export function ExplanationPane({ lecture, pageNumber, slide, loading, error, on
         )}
       </div>
 
-      {slide && (
+      {slide && writtenByAi && (
         <p className="mt-10 border-t border-border pt-4 text-xs text-subtle-foreground">
           Explanations are written by AI and can contain mistakes. Check anything important against your
           slides or with your instructor.
