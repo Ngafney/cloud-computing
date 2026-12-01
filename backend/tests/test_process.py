@@ -378,9 +378,11 @@ def test_text_mode_never_renders_images_and_skips_slides_without_text(pipeline, 
     assert not any(FakeBedrockRuntime.has_image(r) for r in bedrock_runtime.requests)
     slides = client.get(f"/lectures/{lecture_id}/slides")[1]["slides"]
     assert "No text could be extracted" in slides[1]["explanation"] and slides[1]["unreadable_notes"]
+    assert slides[2]["processing_method"] == "skipped" and "empty" in slides[2]["explanation"]   # the blank page
     result = client.get(f"/lectures/{lecture_id}")[1]
     assert result["status"] == "completed"
-    assert (result["metrics"]["text_slides"], result["metrics"]["multimodal_slides"]) == (3, 0)
+    metrics = result["metrics"]
+    assert (metrics["text_slides"], metrics["multimodal_slides"], metrics["skipped_slides"]) == (2, 0, 1)
     assert result["metrics"]["model_invocations"] == 2                           # one slide + the guide
 
 

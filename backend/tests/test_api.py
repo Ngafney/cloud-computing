@@ -20,6 +20,7 @@ LECTURE_KEYS = {
 METRIC_KEYS = {
     "text_slides", "multimodal_slides", "input_tokens", "output_tokens", "model_invocations",
     "inference_ms", "retries", "estimated_cost_usd", "processing_ms", "model_id", "deduplicated_from",
+    "skipped_slides", "incremental_slides",
 }
 MB = 1024 * 1024
 
@@ -390,7 +391,7 @@ def test_other_users_get_404_for_everything(lecture, sign_in, storage, repo):
     for status, payload in attempts:
         assert status == 404 and error_of(payload) == "not_found"
     assert bob.get("/courses")[1] == {"courses": []}
-    assert bob.get("/metrics")[1] == {"lectures": []}
+    assert bob.get("/metrics")[1] == {"lectures": [], "tutor": []}
     # Nothing of Alice's was changed or removed.
     assert alice.get(f"/lectures/{lecture_id}")[1]["status"] == "completed"
     assert alice.get("/courses")[1]["courses"][0]["name"] == "Stochastic Modeling"

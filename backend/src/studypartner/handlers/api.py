@@ -23,7 +23,10 @@ from ..errors import (ApiError, BadRequest, LimitReached, MethodNotAllowed, NotF
                       TransientError)
 from ..repo import S3Repo, empty_metrics
 from ..storage import S3Storage
+from ..tutor.usage import TUTOR_METRIC_COLUMNS, TutorUsage
+from ..study.routes import STUDY_ROUTES, StudyRoutes
 from ..util import error_code, is_valid_id, log_event, new_id, now_iso, where_it_failed
+from ..validation import with_slide_defaults
 
 ACTIVE_STATUSES = ("queued", "processing", "generating_study_guide")
 STALE_MESSAGE = (
@@ -33,6 +36,7 @@ METRIC_COLUMNS = [
     "lecture_id", "title", "status", "processing_mode", "slide_count",
     "text_slides", "multimodal_slides", "input_tokens", "output_tokens", "model_invocations",
     "inference_ms", "retries", "estimated_cost_usd", "processing_ms", "model_id", "deduplicated_from",
+    "skipped_slides", "incremental_slides",
 ]
 _ID = r"([A-Za-z0-9-]{1,64})"
 _MAX_BODY_BYTES = 64 * 1024
@@ -54,9 +58,11 @@ _ROUTES: List[Tuple[str, "re.Pattern[str]", str, bool]] = [
     ("GET", re.compile(rf"^/lectures/{_ID}/slides$"), "list_slides", True),
     ("GET", re.compile(rf"^/lectures/{_ID}/slides/(\d{{1,4}})$"), "get_slide", True),
     ("GET", re.compile(rf"^/lectures/{_ID}/study-guide$"), "get_study_guide", True),
+    ("POST", re.compile(r"^/chat$"), "chat", True),
     ("GET", re.compile(r"^/metrics$"), "get_metrics", True),
     ("GET", re.compile(r"^/metrics\.csv$"), "get_metrics_csv", True),
 ]
+_ROUTES.extend(STUDY_ROUTES)        # flashcards and practice quizzes (study/routes.py)
 
 
 # --- response helpers ----------------------------------------------------------
@@ -94,6 +100,8 @@ def metrics_view(metrics: Optional[dict]) -> dict:
         "processing_ms": int(processing_ms) if processing_ms is not None else None,
         "model_id": str(metrics.get("model_id") or ""),
         "deduplicated_from": metrics.get("deduplicated_from"),
+        "skipped_slides": int(metrics.get("skipped_slides") or 0),
+        "incremental_slides": int(metrics.get("incremental_slides") or 0),
     }
 
 
@@ -172,14 +180,15 @@ def _seconds_since(iso_time: Optional[str], now: float) -> float:
     return now - moment.timestamp()
 
 
-class Api:
+class Api(StudyRoutes):
     def __init__(self, cfg: Config, storage: S3Storage, repo: S3Repo, auth: AuthService,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, tutor: Any = None):
         self.cfg = cfg
         self.storage = storage
         self.repo = repo
         self.auth = auth
         self._clock = clock
+        self.tutor = tutor      # the AI tutor (tutor/service.py); built on first use when not given
 
     # --- entry point ---------------------------------------------------------
     def handle(self, event: dict) -> dict:
@@ -430,7 +439,8 @@ class Api:
             key for key in self.storage.list_keys(keys.slides_prefix(identity["user_id"], lecture_id))
             if keys.slide_number_from_key(key) is not None
         )
-        slides = [s for s in self.storage.get_json_many(slide_keys) if isinstance(s, dict)]
+        # with_slide_defaults: slides stored before `slide_kind` / `builds_on` existed still load.
+        slides = [with_slide_defaults(s) for s in self.storage.get_json_many(slide_keys) if isinstance(s, dict)]
         slides.sort(key=lambda s: s.get("slide_number") or 0)
         return _json(200, {"slides": slides})
 
@@ -441,7 +451,7 @@ class Api:
             found = self.storage.get_json(keys.slide_key(identity["user_id"], lecture_id, int(number)))
         if found is None:
             raise NotFound("This slide has not been processed yet.", code="slide_not_ready")
-        return _json(200, found[0])
+        return _json(200, with_slide_defaults(found[0]))
 
     def get_study_guide(self, identity: dict, event: dict, lecture_id: str) -> dict:
         lecture = self._owned_lecture(identity, lecture_id)
@@ -462,14 +472,26 @@ class Api:
         self.storage.delete_prefix(keys.lecture_prefix(identity["user_id"], lecture_id))
         return _no_content()
 
+    # --- AI tutor ------------------------------------------------------------
+    def chat(self, identity: dict, event: dict) -> dict:
+        body = self._body(event)
+        if self.tutor is None:      # most requests never need Bedrock: create its clients only now
+            from ..tutor.service import build_tutor
+
+            self.tutor = build_tutor(self.cfg, self.storage, self.repo)
+        return _json(200, self.tutor.chat(identity["user_id"], body))
+
     # --- metrics -------------------------------------------------------------
+    def _tutor_rows(self, identity: dict) -> List[dict]:
+        return TutorUsage(self.repo).daily_rows(identity["user_id"])
+
     def _metric_rows(self, identity: dict) -> List[dict]:
         lectures = sorted(self.repo.list_lectures(identity["user_id"]),
                           key=lambda l: l.get("created_at") or "", reverse=True)
         return [metrics_row(l) for l in lectures]
 
     def get_metrics(self, identity: dict, event: dict) -> dict:
-        return _json(200, {"lectures": self._metric_rows(identity)})
+        return _json(200, {"lectures": self._metric_rows(identity), "tutor": self._tutor_rows(identity)})
 
     def get_metrics_csv(self, identity: dict, event: dict) -> dict:
         buffer = io.StringIO()
@@ -477,6 +499,12 @@ class Api:
         writer.writerow(METRIC_COLUMNS)
         for row in self._metric_rows(identity):
             writer.writerow([_csv_cell(row.get(column)) for column in METRIC_COLUMNS])
+        tutor_rows = self._tutor_rows(identity)
+        if tutor_rows:      # a second table after a blank line: the AI tutor's daily totals
+            writer.writerow([])
+            writer.writerow(["tutor_" + column if column == "day" else column for column in TUTOR_METRIC_COLUMNS])
+            for row in tutor_rows:
+                writer.writerow([_csv_cell(row.get(column)) for column in TUTOR_METRIC_COLUMNS])
         return {
             "statusCode": 200,
             "headers": {

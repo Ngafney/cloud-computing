@@ -47,12 +47,18 @@ type LectureMetrics = {
   processing_ms: number | null;    // started → completed
   model_id: string;
   deduplicated_from: string | null; // lecture_id the results were copied from, if any
+  skipped_slides: number;          // title / section / filler slides: a fixed note, no AI call
+  incremental_slides: number;      // "build" slides: only what is new was explained
 };
+
+type SlideKind = "title" | "section" | "filler" | "content" | "incremental";
 
 type Slide = {
   slide_number: number;            // 1-based, the PDF page number
   title: string;
-  processing_method: "text" | "multimodal";
+  processing_method: "text" | "multimodal" | "skipped";  // "skipped" = no AI call was needed
+  slide_kind: SlideKind;           // what the slide is (see "Slide kinds" below)
+  builds_on: number | null;        // incremental only: the slide_number this slide adds to
   explanation: string;             // Markdown + LaTeX ($...$ inline, $$...$$ block)
   definitions: { term: string; definition: string }[];
   formulas: { latex: string; meaning: string; variables: { symbol: string; meaning: string }[] }[];
@@ -63,6 +69,21 @@ type Slide = {
   unreadable_notes: string;        // "" unless part of the slide was ambiguous or unreadable
 };
 ```
+
+### Slide kinds
+Before any AI call the backend looks at the whole deck once and gives every slide a `slide_kind`:
+
+| `slide_kind` | What it is | What the student gets |
+|---|---|---|
+| `content` | an ordinary slide, and every slide the backend is not sure about | the full explanation: about 80-250 words, at most 3 definitions, only formulas that are on the slide, at most 1 AI-made worked example, 2-4 takeaways, 1-2 questions |
+| `incremental` | an "animation build": the previous slide again with something added | a short explanation (about 40-120 words) of **only what is new**. `builds_on` is the slide it adds to; in a chain 8 → 9 → 10 each slide points to the one right before it. The lists are usually empty |
+| `title` | the first slide, when it only has a title, names, a date | one or two fixed sentences, empty lists, `processing_method: "skipped"` |
+| `section` | a short heading and nothing else | the same; `title` is `"Section: <heading>"` |
+| `filler` | "Questions?", "Thank you", an agenda or outline, a blank page | the same |
+
+- `title`, `section` and `filler` slides are written by the backend itself, not by the AI. An `incremental` slide is `"skipped"` too when it adds nothing the backend can read: an exact repeat, or a purely visual change in text-only mode.
+- **Old lectures:** slides stored before these fields existed are returned with `slide_kind: "content"` and `builds_on: null`, and the frontend treats a missing field the same way. `skipped_slides` and `incremental_slides` are `0` for them.
+- The study guide leaves out title and filler slides and treats a build chain as one slide, cited as "(Slides 8-10)".
 
 ## Endpoints
 
@@ -81,14 +102,87 @@ type Slide = {
 | GET | `/lectures/{lecture_id}/slides/{n}` | – | `Slide` (404 if not processed yet) |
 | GET | `/lectures/{lecture_id}/study-guide` | – | `{ markdown, generated_at, model_id }` (404 until completed) |
 | DELETE | `/lectures/{lecture_id}` | – | 204. Deletes the record and all S3 objects |
-| GET | `/metrics` | – | `{ lectures: (LectureMetrics & {lecture_id, title, status, slide_count, processing_mode})[] }` |
-| GET | `/metrics.csv` | – | the same data as `text/csv` |
+| POST | `/chat` | `ChatRequest` | `ChatResponse`: the AI tutor, see below |
+| GET | `/metrics` | – | `{ lectures: (LectureMetrics & {lecture_id, title, status, slide_count, processing_mode})[], tutor: TutorDailyMetrics[] }` |
+| GET | `/metrics.csv` | – | the same data as `text/csv`. If the tutor has been used, a second table (`tutor_day,questions,...`) follows after a blank line |
 
 ### Upload flow
 1. `POST /lectures/upload`. The server rejects files over 25 MB (413), non-`.pdf` filenames (400), and more than 20 lectures per user (429).
 2. The browser sends the file to `upload.url` as `multipart/form-data`: every entry of `upload.fields` first, then `file` last. S3 enforces the size limit and `Content-Type: application/pdf`.
 3. The S3 upload event starts processing automatically. The client polls `GET /lectures/{id}/status` every 3 s until the status is `completed` or `failed`.
 4. While the status is `processing`, `GET /lectures/{id}/slides` already returns the slides that are done.
+
+### AI tutor
+
+`POST /chat` answers one question from the student's own slides and says which slides the answer comes from. It runs inside the API request and is expected to take a few seconds (the API function's limit is 30 s).
+
+```ts
+type ChatRequest = {
+  question: string;                // 1 to 1,000 characters
+  scope: { type: "lecture"; lecture_id: string }   // one lecture (must be "completed")
+       | { type: "course"; course_id: string };    // every completed lecture of the course (the newest 20)
+  history?: ChatTurn[];            // earlier turns, oldest first. The server keeps the last 6 and trims each to 1,200 characters
+};
+
+type ChatTurn = {
+  role: "user" | "assistant";
+  content: string;
+  citations?: { lecture_id: string; slide_number: number }[];  // optional, assistant turns: echo the citations of that answer
+};
+
+type ChatResponse = {
+  answer: string;                  // Markdown + LaTeX, with citations inline: "[Slide 14]" or "[Markov Chains · Slide 14]"
+  citations: { lecture_id: string; lecture_title: string; slide_number: number }[];
+  supported: boolean;              // false = not backed by the student's slides
+  usage: {
+    input_tokens: number; output_tokens: number;   // the chat model
+    embedding_tokens: number;      // embedding the question (0 with keyword retrieval)
+    retrieval_ms: number;          // finding the slides (and rendering the slide image, if one was sent)
+    inference_ms: number;          // the chat model's answer
+    estimated_cost_usd: number;    // chat model + embedding
+    retrieval_mode: "semantic" | "keyword" | "hybrid";
+    retrieved_slides: number;      // slides given to the model
+    image_attached: boolean;       // the original slide image was sent too
+  };
+  remaining_today: number;         // questions left today for this user
+};
+
+type TutorDailyMetrics = {         // one row per UTC day with at least one answer, newest first
+  day: string;                     // "2026-12-01"
+  questions: number;
+  input_tokens: number; output_tokens: number; embedding_tokens: number;
+  retrieved_slides: number;
+  retrieval_ms: number; inference_ms: number;       // totals
+  avg_retrieval_ms: number; avg_inference_ms: number;
+  estimated_cost_usd: number; avg_cost_usd: number;
+  semantic: number; keyword: number; hybrid: number; // questions per retrieval mode
+  images: number;                  // answers that used a slide image
+  unsupported: number;             // answers with supported = false
+};
+```
+
+How it behaves:
+
+- **Grounded.** The model only gets the slides retrieved for this question: up to 6 by similarity, plus every slide the question names ("slide 14", "slides 3-5", "lecture 2 slide 4"), plus the slides cited in the previous answer (for follow-ups). At most 12 slides in total.
+- **Citations are checked.** Every entry of `citations`, and every `[Slide N]` marker in `answer`, refers to a slide that was retrieved for this question. Anything else the model cites is removed before the answer is returned.
+- **`supported`** is `true` only when the model says the answer is backed by the slides **and** at least one valid citation remains. When it is `false`, the answer says so in its first sentence; general knowledge, if any, follows a line starting with `**Not from your lecture materials:**`. The same label marks examples the tutor made up itself inside a supported answer.
+- **`retrieval_mode`.** `semantic` = slide embeddings (Amazon Titan Text Embeddings V2) and cosine similarity. `keyword` = a BM25 keyword search over the same slide text, used when a lecture has no embeddings yet or the embedding model cannot be reached. `hybrid` = a course question where some lectures were searched one way and some the other. A lecture without a search index gets one built in the background on its first question.
+- **Slide image.** For a question about a diagram, graph, figure, table or equation, the original slide is rendered from the PDF and sent to the model as well: the slide the question names, or else the best match if it was processed as `multimodal`. Never more than one image.
+- **Limit.** 30 questions per user per UTC day (`TutorDailyLimit`). A question that fails on our side does not count. `remaining_today` is the number left after this answer.
+- **Privacy.** Conversations are not stored. The browser keeps the history and sends it along; the server keeps only counts, timings and costs per day (`TutorDailyMetrics`).
+
+Errors of `POST /chat`:
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `validation_error` | no question, more than 1,000 characters, a malformed `scope` or `history` |
+| 404 | `not_found` | the lecture or course does not exist or belongs to someone else |
+| 409 | `lecture_not_ready` | the lecture is not `completed` yet |
+| 409 | `tutor_not_ready` | the course has no completed lecture |
+| 429 | `tutor_limit_reached` | today's questions are used up (resets at midnight UTC) |
+| 429 | `ai_budget_reached` | the project's daily AI budget is used up |
+| 503 | `try_again` | the model was busy or its answer was unusable: ask again |
+| 503 | `tutor_unavailable` | the chat model cannot be used (the owner must check Bedrock access) |
 
 ### Other error codes the frontend may see
 | Status | Codes |
@@ -99,6 +193,134 @@ type Slide = {
 | 429 | `processing_limit_reached` (more than 2 lectures processing at once), `course_limit_reached` (30 courses) |
 | 503 | `try_again` |
 
+## Flashcards
+
+About 15–30 cards per lecture, scaled to the amount of content (SPEC §2.5). New lectures get their cards automatically at the end of processing, right after the study guide. Older lectures (and lectures whose cards failed) get them on request. Cards are written by the processing function, never by the API call itself, so the client polls.
+
+```ts
+type Flashcard = {
+  card_id: string;                 // "c01", "c02", ...
+  front: string; back: string;     // Markdown + LaTeX ($...$)
+  type: "concept" | "definition" | "formula" | "application" | "comparison";
+  slide_numbers: number[];         // slides the card is based on; link to /lectures/{id}?slide=N
+};
+
+type Flashcards = {
+  status: "ready" | "generating" | "not_generated" | "failed";
+  cards: Flashcard[];              // [] unless status = "ready"
+  generated_at: string | null;
+  model_id: string;                // "" until ready
+  progress: { [card_id: string]: "known" | "review" };   // only cards the student has marked
+  error_message: string | null;    // set when status = "failed"
+};
+```
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/lectures/{lecture_id}/flashcards` | – | `Flashcards` |
+| POST | `/lectures/{lecture_id}/flashcards` | – (no body) | `Flashcards`. **202** with `status: "generating"` when generation was started or is already running; **200** when the cards already exist. Safe to call again |
+| PUT | `/lectures/{lecture_id}/flashcards/progress` | `{ card_id, state: "known" \| "review" \| null }` | `{ progress }`: the whole updated map. `null` clears the mark |
+
+- While `status` is `generating`, poll `GET .../flashcards` every 3 s. A generation that has not finished after 20 minutes is reported as `failed`, and `POST` starts it again.
+- A failure to write the cards never fails the lecture: the lecture stays `completed` and only `status: "failed"` is recorded here.
+- Errors: 409 `lecture_not_ready` (POST before the lecture is `completed`), 404 `flashcards_not_ready` and 404 `card_not_found` (PUT), 400 `validation_error`.
+
+## Practice quiz
+
+The student picks the difficulty, the number of questions and the question types (SPEC §2.6). The quiz is written asynchronously by the processing function. Answers, explanations and rubrics are **not sent to the browser until the quiz has been submitted**.
+
+```ts
+type QuestionType = "multiple_choice" | "true_false" | "short_answer" | "computational" | "conceptual";
+type Difficulty = "easy" | "medium" | "hard";
+type Answer = number | boolean | string;   // choice index (0-based) | true/false | number or text
+
+type QuizSummary = {
+  quiz_id: string;
+  status: "generating" | "ready" | "failed";
+  difficulty: Difficulty;
+  count: number;                   // questions in the quiz (the number asked for until it is ready)
+  types: QuestionType[];
+  created_at: string;
+  attempt_count: number;
+  best_score: number | null;       // best percent (0..100) over all attempts; null if never submitted
+  error_message: string | null;    // set when status = "failed"
+};
+
+type Question = {
+  question_id: string;             // "q01", "q02", ...
+  type: QuestionType;
+  prompt: string;                  // Markdown + LaTeX
+  choices?: string[];              // multiple_choice only
+  slide_numbers: number[];
+  difficulty: Difficulty;
+  // Only after the quiz has been submitted at least once:
+  answer?: Answer;                 // choice index | boolean | number | reference answer (text)
+  tolerance?: number;              // computational: accepted relative error, 0.01 = 1 %
+  explanation?: string;            // Markdown + LaTeX
+  rubric?: string;                 // short_answer and conceptual: what a full answer contains
+};
+
+type Quiz = QuizSummary & {
+  lecture_id: string; generated_at: string | null; model_id: string;
+  submitted: boolean;
+  questions: Question[];           // [] unless status = "ready"
+  result: QuizResult | null;       // the latest attempt; null until submitted
+};
+
+type QuizResult = {
+  quiz_id: string; attempt_id: string; submitted_at: string;
+  score: { correct: number; incorrect: number; pending: number; total: number; percent: number };
+  self_grade_required: boolean;    // true while score.pending > 0
+  results: {
+    question_id: string; type: QuestionType;
+    your_answer: Answer | null;    // null = left blank (or not usable)
+    correct: boolean | null;       // null = waiting for the student's own mark
+    self_grade_required: boolean;
+    self_graded: boolean;
+    correct_answer: Answer;
+    tolerance?: number;
+    explanation: string;
+    rubric?: string;
+    slide_numbers: number[];
+  }[];
+};
+```
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| POST | `/lectures/{lecture_id}/quizzes` | `{ difficulty, count, types? }`: `count` is 5..20; `types` defaults to all five (defaults: `"medium"`, `10`) | `{ quiz_id, status: "generating" }` (**202**) |
+| GET | `/lectures/{lecture_id}/quizzes` | – | `{ quizzes: QuizSummary[] }` (newest first) |
+| GET | `/lectures/{lecture_id}/quizzes/{quiz_id}` | – | `Quiz` |
+| POST | `/lectures/{lecture_id}/quizzes/{quiz_id}/submit` | `{ answers: { [question_id]: Answer \| null } }` | `QuizResult`. Stores a new attempt (a quiz can be retaken) |
+| PATCH | `/lectures/{lecture_id}/quizzes/{quiz_id}/submit` | `{ self_grades: { [question_id]: boolean }, attempt_id? }` | `QuizResult` with the student's own marks applied. Without `attempt_id` the latest attempt is used |
+
+### Grading
+Grading is deterministic and done by the server, with no AI call:
+- `multiple_choice`: the chosen index must equal the answer index. `true_false`: the boolean must match.
+- `computational`: `|given − answer| ≤ tolerance × |answer|` (relative tolerance, 1 % unless the question says otherwise). A numeric string such as `"0.161"` is accepted; anything else counts as blank.
+- `short_answer` and `conceptual` are **not auto-graded**. The result has `correct: null` and `self_grade_required: true` with the reference answer and rubric. The student compares and sends their own mark with `PATCH .../submit`. Auto-graded questions cannot be overruled that way.
+- A blank answer is wrong for every type (nothing to self-grade). Unknown question ids are ignored.
+- `score.percent` is `correct / total`. While `score.pending > 0` it can still go up.
+
+### How questions are checked before they are stored
+- For every `computational` question the model must also return the calculation as an arithmetic expression (for example `0.95*0.01 / (0.95*0.01 + 0.05*0.99)`). The backend computes it with a **safe evaluator** (numbers, `+ - * / // % **`, brackets and a short list of maths functions; never `eval`) and stores **that** value as the answer. A question whose expression cannot be computed is dropped.
+- Multiple-choice questions need 3–6 distinct choices and exactly one correct one; "all of the above"-style choices are rejected, and the choices are shuffled.
+- A quiz can therefore end up with fewer questions than asked for; `count` then shows the real number. If fewer than 3 usable questions can be written, the quiz is `failed`.
+
+### Limits and errors
+- At most **10 new quizzes per user per day** (UTC): 429 `quiz_limit_reached`. Retaking a quiz is not limited. The 20 most recent attempts of a quiz are kept.
+- 409 `lecture_not_ready` (lecture not `completed`), 409 `quiz_not_ready` (submit while `generating` or `failed`), 409 `quiz_not_submitted` (PATCH before any submit), 404 `quiz_not_found`, 404 `attempt_not_found`, 400 `validation_error`.
+- A quiz that is still `generating` after 20 minutes is reported as `failed`.
+
+### Storage (backend only)
+```
+users/{user_id}/lectures/{lecture_id}/flashcards.json           { cards, generated_at, model_id }
+users/{user_id}/lectures/{lecture_id}/flashcards_progress.json  { progress }
+users/{user_id}/lectures/{lecture_id}/quizzes/{quiz_id}.json    a quiz with its answers and attempts
+db/usage/quizzes/{yyyy-mm-dd}/{user_id}.json                    quizzes requested by a user that day
+```
+Deleting a lecture (or its course) deletes its cards, progress and quizzes too. The lecture record also holds `flashcards_status` and, under `metrics.study_tools`, the tokens, model calls and estimated cost of flashcard and quiz generation. Those numbers are kept apart from the lecture's processing metrics, so `GET /metrics` still compares processing runs like for like; they do count towards the daily AI budget.
+
 ## Storage layout (backend only)
 Everything lives in **one private S3 bucket**. DynamoDB is blocked in the lab account, so S3 is the database too. Concurrent updates are made safe with S3 conditional writes (`If-Match` / `If-None-Match`).
 ```
@@ -106,7 +328,10 @@ users/{user_id}/courses/{course_id}.json             a course
 users/{user_id}/lectures/{lecture_id}/lecture.json   lecture record + metrics
 users/{user_id}/lectures/{lecture_id}/original.pdf   the upload
 users/{user_id}/lectures/{lecture_id}/slides/007.json (a Slide; processed_slides = number of these)
+users/{user_id}/lectures/{lecture_id}/analysis.json  slide kinds and builds, made once when processing starts
 users/{user_id}/lectures/{lecture_id}/study_guide.md
+users/{user_id}/lectures/{lecture_id}/embeddings.json  AI tutor search index: {model_id, dims, items: [{slide_number, title, text_for_retrieval, vector}]}
+users/{user_id}/tutor/usage/{yyyy-mm-dd}.json          AI tutor: questions asked that day and totals (no questions or answers)
 db/users/{email}.json          sign-in profile (password hash)
 db/config/auth_secret.json     token signing secret
 db/loginfail/{email}.json      failed sign-in counter (expires after 1 day)

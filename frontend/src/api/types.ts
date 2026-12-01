@@ -36,6 +36,10 @@ export type LectureMetrics = {
   model_id: string
   /** lecture_id the results were copied from, if any */
   deduplicated_from: string | null
+  /** title / section / filler slides that got a fixed note instead of an AI call (0 or absent on older data) */
+  skipped_slides?: number
+  /** "build" slides where only what is new was explained (0 or absent on older data) */
+  incremental_slides?: number
 }
 
 export type Lecture = {
@@ -73,11 +77,22 @@ export type WorkedExample = {
   source: 'lecture' | 'supplemental'
 }
 
+/**
+ * What a slide is. "incremental" is an animation build: the previous slide again with
+ * something added. Title, section and filler slides carry a one-line note, not a full explanation.
+ */
+export type SlideKind = 'title' | 'section' | 'filler' | 'content' | 'incremental'
+
 export type Slide = {
   /** 1-based, the PDF page number */
   slide_number: number
   title: string
-  processing_method: 'text' | 'multimodal'
+  /** "skipped": no AI call was needed, the backend wrote a short fixed note */
+  processing_method: 'text' | 'multimodal' | 'skipped'
+  /** Missing on slides stored before this field existed: treat that as "content". */
+  slide_kind?: SlideKind
+  /** Incremental slides only: the slide_number this slide adds to. */
+  builds_on?: number | null
   /** Markdown + LaTeX ($...$ inline, $$...$$ block) */
   explanation: string
   definitions: SlideDefinition[]
@@ -136,6 +151,72 @@ export type LectureMetricsRow = LectureMetrics & {
   slide_count: number | null
   processing_mode: ProcessingMode
 }
-export type MetricsResponse = { lectures: LectureMetricsRow[] }
+export type MetricsResponse = { lectures: LectureMetricsRow[]; tutor?: TutorDailyMetrics[] }
 
 export type ApiErrorBody = { error: { code: string; message: string } }
+
+/* ---- AI tutor (POST /chat) ---- */
+
+/** Ask about one lecture, or about every finished lecture of a course. */
+export type TutorScope = { type: 'lecture'; lecture_id: string } | { type: 'course'; course_id: string }
+
+export type TutorCitation = { lecture_id: string; lecture_title: string; slide_number: number }
+
+/**
+ * One earlier turn of the conversation. The browser keeps the conversation
+ * (the server stores none of it) and sends the last 6 turns along.
+ */
+export type ChatTurn = {
+  role: 'user' | 'assistant'
+  content: string
+  /** For assistant turns: the slides that answer cited, so a follow-up knows what "this" means. */
+  citations?: { lecture_id: string; slide_number: number }[]
+}
+
+export type ChatRequestBody = { question: string; scope: TutorScope; history?: ChatTurn[] }
+
+export type RetrievalMode = 'semantic' | 'keyword' | 'hybrid'
+
+export type ChatUsage = {
+  input_tokens: number
+  output_tokens: number
+  embedding_tokens: number
+  retrieval_ms: number
+  inference_ms: number
+  estimated_cost_usd: number
+  retrieval_mode: RetrievalMode
+  retrieved_slides: number
+  image_attached: boolean
+}
+
+export type ChatResponse = {
+  /** Markdown + LaTeX, with [Slide N] citations inline */
+  answer: string
+  citations: TutorCitation[]
+  /** false when the answer is not backed by the student's slides */
+  supported: boolean
+  usage: ChatUsage
+  /** questions left today (30 per day, resets at midnight UTC) */
+  remaining_today: number
+}
+
+/** One day of tutor use, from GET /metrics. */
+export type TutorDailyMetrics = {
+  day: string
+  questions: number
+  input_tokens: number
+  output_tokens: number
+  embedding_tokens: number
+  retrieved_slides: number
+  retrieval_ms: number
+  inference_ms: number
+  avg_retrieval_ms: number
+  avg_inference_ms: number
+  estimated_cost_usd: number
+  avg_cost_usd: number
+  semantic: number
+  keyword: number
+  hybrid: number
+  images: number
+  unsupported: number
+}

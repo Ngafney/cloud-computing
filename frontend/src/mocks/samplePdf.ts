@@ -1,7 +1,7 @@
 /**
  * SAMPLE DATA FOR MOCK MODE ONLY (VITE_USE_MOCK_API=true).
  *
- * Draws a tiny three-slide PDF in the browser so the lecture viewer has a real
+ * Draws a tiny five-slide PDF in the browser so the lecture viewer has a real
  * file to show without any backend. Nothing here is used in a real build.
  */
 
@@ -117,9 +117,9 @@ export function buildPdf(pageStreams: string[]): Uint8Array {
   return new TextEncoder().encode(output)
 }
 
-/** The three slides that match the sample explanations in sampleData.ts. */
+/** The five slides that match the sample explanations in sampleData.ts. */
 export function buildSampleLecturePdf(): Uint8Array {
-  const total = 3
+  const total = 5
 
   const slide1 = new Page()
     .frame('Conditional Probability', 1, total)
@@ -156,8 +156,9 @@ export function buildSampleLecturePdf(): Uint8Array {
     .text(82, 173, 18, 'P(B) = P(B | A) P(A) + P(B | not A) P(not A)')
     .text(82, 120, 15, 'Use it to work out the denominator when P(B) is not given directly.', 'F1', GREY)
 
-  const slide3 = new Page()
-    .frame('Worked Example: Medical Test', 3, total)
+  // Drawn twice: as slide 3, and again as slide 4 with a little added (a "build").
+  const medicalTest = (pageNumber: number) => new Page()
+    .frame('Worked Example: Medical Test', pageNumber, total)
     .text(82, 404, 18, '-  1% of patients have the disease (prevalence).')
     .text(82, 376, 18, '-  The test detects 95% of true cases (sensitivity).')
     .text(82, 348, 18, '-  5% of healthy patients still test positive (false positives).')
@@ -190,5 +191,24 @@ export function buildSampleLecturePdf(): Uint8Array {
     .line(878, 68, 890, 79, FAINT, 0.8)
     .line(850, 64, 888, 62, FAINT, 0.8)
 
-  return buildPdf([slide1.toStream(), slide2.toStream(), slide3.toStream()])
+  const slide3 = medicalTest(3)
+
+  // The lecturer shows slide 3 again with the counts added and a box round the two positives.
+  const slide4 = medicalTest(4)
+    .line(654, 254, 884, 254, ACCENT, 1.4)
+    .line(884, 254, 884, 136, ACCENT, 1.4)
+    .line(884, 136, 654, 136, ACCENT, 1.4)
+    .line(654, 136, 654, 254, ACCENT, 1.4)
+    .text(82, 76, 16, 'Out of 10,000 patients: 95 true positives, 495 false positives', 'F2', ACCENT)
+
+  // A section divider: a heading in the middle of the page and nothing to study.
+  const slide5 = new Page()
+    .rect(60, 262, 6, 52, ACCENT)
+    .text(86, 276, 40, 'Part 2: Independent Events', 'F2')
+    .text(88, 236, 18, 'Next lecture', 'F1', GREY)
+    .line(60, 50, 900, 50, FAINT, 1)
+    .text(60, 30, 11, "Sample lecture (mock mode) - Conditional Probability and Bayes' Theorem", 'F1', GREY)
+    .text(868, 30, 11, `5 / ${total}`, 'F1', GREY)
+
+  return buildPdf([slide1, slide2, slide3, slide4, slide5].map((slide) => slide.toStream()))
 }

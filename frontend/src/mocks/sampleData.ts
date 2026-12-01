@@ -47,22 +47,26 @@ export function emptyMetrics(): LectureMetrics {
     processing_ms: null,
     model_id: SAMPLE_MODEL_ID,
     deduplicated_from: null,
+    skipped_slides: 0,
+    incremental_slides: 0,
   }
 }
 
 /** Invented numbers in a believable range. Not measurements. */
 export const sampleLectureMetrics: LectureMetrics = {
   text_slides: 0,
-  multimodal_slides: 3,
-  input_tokens: 6240,
-  output_tokens: 3180,
-  model_invocations: 4,
-  inference_ms: 14200,
+  multimodal_slides: 4,
+  input_tokens: 8960,
+  output_tokens: 3410,
+  model_invocations: 5,
+  inference_ms: 16900,
   retries: 0,
-  estimated_cost_usd: 0.0011,
-  processing_ms: 21500,
+  estimated_cost_usd: 0.0014,
+  processing_ms: 24600,
   model_id: SAMPLE_MODEL_ID,
   deduplicated_from: null,
+  skipped_slides: 1,
+  incremental_slides: 1,
 }
 
 export const sampleSlides: Slide[] = [
@@ -292,6 +296,43 @@ So only about 16% of positive results are real. The intuition: out of 10,000 pat
     unreadable_notes:
       'There is a small handwritten mark in the bottom-right corner of the slide that is too faint to read. It does not appear to affect the example.',
   },
+  // A "build" slide: slide 3 again with a little added. Only what is new is explained.
+  {
+    slide_number: 4,
+    title: 'Worked Example: Medical Test',
+    processing_method: 'multimodal',
+    slide_kind: 'incremental',
+    builds_on: 3,
+    explanation: String.raw`The slide now adds the same result **in whole numbers** (builds on Slide 3). Out of 10,000 patients, 100 have the disease and 95 of them test positive. The other 9,900 are healthy, and 495 of *them* test positive too. That makes 590 positive results, of which only 95 are real:
+
+$$\frac{95}{95 + 495} \approx 0.161$$
+
+It is the same 16% as before. Counting people makes the reason easy to see: the healthy group is 99 times larger, so even its small error rate produces most of the positives.`,
+    definitions: [],
+    formulas: [],
+    worked_examples: [],
+    key_takeaways: ['Rewriting probabilities as counts out of 10,000 is a quick way to check a Bayes calculation.'],
+    questions: [],
+    visual_description:
+      'A box now frames the two "Positive" leaves of the tree, and a line under the calculation gives the counts: 95 true positives and 495 false positives.',
+    unreadable_notes: '',
+  },
+  // A section divider: nothing to teach, so there is only a one-line note and no AI call.
+  {
+    slide_number: 5,
+    title: 'Section: Part 2: Independent Events',
+    processing_method: 'skipped',
+    slide_kind: 'section',
+    builds_on: null,
+    explanation: 'The lecture moves on to a new part: **Part 2: Independent Events**. Also on the slide: Next lecture.',
+    definitions: [],
+    formulas: [],
+    worked_examples: [],
+    key_takeaways: [],
+    questions: [],
+    visual_description: '',
+    unreadable_notes: '',
+  },
 ]
 
 export const sampleStudyGuide = String.raw`# Conditional Probability and Bayes' Theorem
@@ -382,6 +423,8 @@ export function placeholderSlide(
     slide_number: slideNumber,
     title,
     processing_method: method,
+    slide_kind: 'content',
+    builds_on: null,
     explanation:
       '**Sample text (mock mode).** No AI model was called. With the real backend connected, this panel shows a full tutor-style explanation of the slide.' +
       (excerpt ? `\n\nText found on this slide:\n\n> ${excerpt.replace(/([\\`*_$[\]<>#|~])/g, '\\$1')}` : ''),

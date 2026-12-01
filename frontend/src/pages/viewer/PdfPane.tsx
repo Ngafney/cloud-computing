@@ -1,5 +1,6 @@
 import { ChevronLeft, ChevronRight, Maximize, ZoomIn, ZoomOut } from 'lucide-react'
 import type { FormEvent } from 'react'
+import type { Slide } from '@/api/types'
 import { Button } from '@/components/ui/button'
 import { Callout, Progress, Skeleton } from '@/components/ui/primitives'
 import { PdfCanvas } from './PdfCanvas'
@@ -21,6 +22,8 @@ type PdfPaneProps = {
   readySlides: ReadonlySet<number>
   processing: boolean
   slideTitle?: string
+  /** The explained slides by number, so thumbnails can mark build and filler slides. */
+  slides?: ReadonlyMap<number, Slide>
 }
 
 /** The left half of the viewer: the original slide with paging, zoom and thumbnails. */
@@ -36,6 +39,7 @@ export function PdfPane({
   readySlides,
   processing,
   slideTitle,
+  slides,
 }: PdfPaneProps) {
   const ready = pdf.status === 'ready'
 
@@ -189,6 +193,7 @@ export function PdfPane({
           onSelect={onPageChange}
           readySlides={readySlides}
           processing={processing}
+          slides={slides}
         />
       )}
     </div>

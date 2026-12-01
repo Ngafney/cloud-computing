@@ -6,6 +6,7 @@ Everything the app stores lives in ONE private bucket:
     users/{user_id}/lectures/{lecture_id}/lecture.json   lecture record + metrics
     users/{user_id}/lectures/{lecture_id}/original.pdf   the upload
     users/{user_id}/lectures/{lecture_id}/slides/007.json
+    users/{user_id}/lectures/{lecture_id}/analysis.json  deck pre-analysis (slide kinds, builds)
     users/{user_id}/lectures/{lecture_id}/study_guide.md
     db/users/{email}.json          sign-in profile (password hash)
     db/config/auth_secret.json     token signing secret
@@ -74,6 +75,10 @@ def slide_key(user_id: str, lecture_id: str, slide_number: int) -> str:
 
 def guide_key(user_id: str, lecture_id: str) -> str:
     return lecture_prefix(user_id, lecture_id) + "study_guide.md"
+
+
+def analysis_key(user_id: str, lecture_id: str) -> str:
+    return lecture_prefix(user_id, lecture_id) + "analysis.json"
 
 
 def db_user_key(email: str) -> str:

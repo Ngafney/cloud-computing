@@ -3,9 +3,10 @@
  * so that previewing in mock mode is a fair rehearsal for the real backend.
  */
 import { beforeEach, describe, expect, it } from 'vitest'
-import type { Course, Lecture, LoginResponse, UploadResponse } from '@/api/types'
+import type { Course, Lecture, LoginResponse, Slide, UploadResponse } from '@/api/types'
 import { buildUploadForm } from '@/api/upload'
 import { MOCK_API_URL } from '@/config'
+import { buildsOnOf, slideKindOf } from '@/pages/viewer/slideKind'
 import { SAMPLE_COURSE_ID, SAMPLE_LECTURE_ID } from './sampleData'
 import { buildSampleLecturePdf } from './samplePdf'
 import {
@@ -116,14 +117,14 @@ describe('courses', () => {
 })
 
 describe('sample lecture', () => {
-  it('is completed, with three slides and a study guide', async () => {
+  it('is completed, with five slides and a study guide', async () => {
     const lecture = await json<Lecture>(await call('GET', `/lectures/${SAMPLE_LECTURE_ID}`))
-    expect(lecture).toMatchObject({ status: 'completed', slide_count: 3, processed_slides: 3 })
+    expect(lecture).toMatchObject({ status: 'completed', slide_count: 5, processed_slides: 5 })
 
     const { slides } = await json<{ slides: { slide_number: number }[] }>(
       await call('GET', `/lectures/${SAMPLE_LECTURE_ID}/slides`),
     )
-    expect(slides.map((s) => s.slide_number)).toEqual([1, 2, 3])
+    expect(slides.map((s) => s.slide_number)).toEqual([1, 2, 3, 4, 5])
     expect((await call('GET', `/lectures/${SAMPLE_LECTURE_ID}/slides/2`)).status).toBe(200)
     expect((await call('GET', `/lectures/${SAMPLE_LECTURE_ID}/slides/9`)).status).toBe(404)
 
@@ -136,11 +137,36 @@ describe('sample lecture', () => {
     expect(url).toMatch(/^blob:/)
   })
 
-  it('builds a structurally valid three-page PDF', () => {
+  it('shows a build slide and a section divider, so demo mode covers every kind of slide', async () => {
+    const { slides } = await json<{ slides: Slide[] }>(await call('GET', `/lectures/${SAMPLE_LECTURE_ID}/slides`))
+    expect(slides.map((s) => slideKindOf(s))).toEqual(['content', 'content', 'content', 'incremental', 'section'])
+    const [previous, build, section] = [slides[2], slides[3], slides[4]]
+    const words = (text: string) => text.split(/\s+/).length
+
+    // The build points at the slide right before it and says only what is new, briefly.
+    expect(build).toMatchObject({ builds_on: 3, processing_method: 'multimodal', definitions: [], questions: [] })
+    expect(buildsOnOf(build)).toBe(3)
+    expect(build.title).toBe(previous.title)
+    expect(words(build.explanation)).toBeLessThan(words(previous.explanation) / 2)
+
+    // The section divider needed no AI: a one-line note and empty lists.
+    expect(section).toMatchObject({ processing_method: 'skipped', builds_on: null, key_takeaways: [], formulas: [] })
+    expect(section.title).toBe('Section: Part 2: Independent Events')
+    expect(words(section.explanation)).toBeLessThan(25)
+
+    const lecture = await json<Lecture>(await call('GET', `/lectures/${SAMPLE_LECTURE_ID}`))
+    expect(lecture.metrics).toMatchObject({ multimodal_slides: 4, skipped_slides: 1, incremental_slides: 1 })
+  })
+
+  it('builds a structurally valid five-page PDF', () => {
     const text = new TextDecoder().decode(buildSampleLecturePdf())
     expect(text.startsWith('%PDF-1.4')).toBe(true)
     expect(text.trimEnd().endsWith('%%EOF')).toBe(true)
-    expect(text.match(/\/Type \/Page /g)).toHaveLength(3)
+    expect(text.match(/\/Type \/Page /g)).toHaveLength(5)
+    // Slide 4 is slide 3 again with something added: that is what makes it a "build".
+    expect(text.match(/A patient tests positive/g)).toHaveLength(2)
+    expect(text.match(/Out of 10,000 patients/g)).toHaveLength(1)
+    expect(text.match(/Part 2: Independent Events/g)).toHaveLength(1)
     // The cross-reference table must point at the real start of each object.
     const xrefOffset = Number(/startxref\n(\d+)/.exec(text)![1])
     expect(text.slice(xrefOffset, xrefOffset + 4)).toBe('xref')

@@ -20,7 +20,8 @@ Then open the address it prints (usually http://localhost:5173).
 `.env.example` turns on **demo mode** (`VITE_USE_MOCK_API=true`). In demo mode:
 
 - Any email and password signs you in.
-- You get a sample course with a finished three-slide lecture (with maths, a worked example and a study guide) and one failed upload, so you can see every screen.
+- You get a sample course with a finished five-slide lecture (with maths, a worked example and a study guide) and one failed upload, so you can see every screen. Slide 4 is a "build" of slide 3 (only what is new is explained) and slide 5 is a section divider (a one-line card, no explanation).
+- The sample lecture also has hand-written **flashcards** and a **practice quiz** (with a calculation question). "Generating" a new quiz or deck takes a few pretend seconds and picks from that sample content.
 - You can upload your own PDF. It is shown in the viewer and "processed" with a pretend progress bar. **No AI is called**, so the explanations for your own PDF are placeholder text.
 - Tip: a file with `fail` in its name (for example `fail-test.pdf`) pretends to fail, so you can see the error state.
 - Nothing is saved, and nothing is sent to AWS. Reloading the page resets everything.
@@ -111,5 +112,6 @@ frontend/
 - **Uploads** follow the contract exactly: ask the API for an upload form, send every form field first and the file last straight to S3 (with no `Authorization` header), then check `/status` every 3 seconds. Files are checked in the browser first (PDF only, 25 MB at most). If the upload fails, the half-created lecture is deleted so it doesn't count towards the 20-lecture limit.
 - **The PDF viewer** uses PDF.js. The link to a PDF only lasts five minutes, so the viewer asks for a new link each time, downloads the whole file straight away, and tries once more with a fresh link if storage refuses it.
 - **AI text is treated as untrusted.** Markdown from the backend is rendered without raw HTML, and maths is rendered with KaTeX in its safe mode.
-- **Flashcards, Practice Quiz and AI Tutor** are "coming soon" placeholders (P1 in `SPEC.md`).
+- **Flashcards and Practice Quiz** are "coming soon" placeholders (P1 in `SPEC.md`).
+- **AI Tutor** (the last tab of a course, `pages/course/TutorTab.tsx`) is a chat about one lecture or the whole course. Each answer lists the slides it comes from as links into the viewer, and an answer that is not backed by your slides is marked "Not from your lecture materials". The conversation is kept in the browser tab only (sessionStorage); the server stores none of it. In demo mode the answers are hand-written samples for the sample lecture.
 - **Light and dark mode** follow your device by default. Change it in Settings or with the sun/moon button.

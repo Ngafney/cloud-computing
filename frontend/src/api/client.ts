@@ -1,6 +1,8 @@
 import { apiJson, apiText } from './http'
 import type {
   AuthUser,
+  ChatRequestBody,
+  ChatResponse,
   LoginBody,
   LoginResponse,
   Course,
@@ -76,6 +78,12 @@ export const api = {
   },
   deleteLecture(lectureId: string): Promise<void> {
     return apiJson<void>(`/lectures/${id(lectureId)}`, { method: 'DELETE' })
+  },
+
+  /* AI tutor */
+  /** One question to the tutor. 429 `tutor_limit_reached` = today's questions are used up. */
+  askTutor(body: ChatRequestBody, signal?: AbortSignal): Promise<ChatResponse> {
+    return apiJson<ChatResponse>('/chat', { method: 'POST', body, signal })
   },
 
   /* Metrics */

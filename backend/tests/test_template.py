@@ -84,7 +84,7 @@ def test_functions_use_the_expected_runtime_and_sizes():
     assert globals_["Runtime"] == "python3.13" and globals_["Architectures"] == ["x86_64"]
     assert set(FUNCTIONS) == {"ApiFunction", "ProcessFunction", "WebFunction"}
     api, process, web = (FUNCTIONS[n]["Properties"] for n in ("ApiFunction", "ProcessFunction", "WebFunction"))
-    assert (api["MemorySize"], api["Timeout"]) == (512, 15)
+    assert (api["MemorySize"], api["Timeout"]) == (1024, 30)      # POST /chat waits for a model answer
     assert (process["MemorySize"], process["Timeout"]) == (2048, 300)
     assert (web["MemorySize"], web["Timeout"]) == (256, 10)
     assert api["FunctionName"] == {"Sub": "${AWS::StackName}-api"}
@@ -148,8 +148,9 @@ def test_roles_are_least_privilege():
     s3_actions = {"s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"}
     log_actions = {"logs:CreateLogStream", "logs:PutLogEvents"}
     assert _actions("WebRole") == log_actions
-    assert _actions("ApiRole") == log_actions | s3_actions
-    assert _actions("ProcessRole") == log_actions | s3_actions | {"bedrock:InvokeModel", "lambda:InvokeFunction"}
+    ai_actions = {"bedrock:InvokeModel", "lambda:InvokeFunction"}
+    assert _actions("ApiRole") == log_actions | s3_actions | ai_actions       # the AI tutor runs in the API
+    assert _actions("ProcessRole") == log_actions | s3_actions | ai_actions
     for role in ROLES:
         for statement in _statements(role):
             assert statement["Effect"] == "Allow"
@@ -158,7 +159,7 @@ def test_roles_are_least_privilege():
                 assert resource != "*" and resource != {"Sub": "*"}, f"{role}: wildcard resource"
                 text = resource.get("Sub") or resource.get("GetAtt")
                 if statement["Action"] == "bedrock:InvokeModel":
-                    assert "amazon.nova-" in text
+                    assert "amazon.nova-" in text or text.endswith("::foundation-model/${EmbeddingModelId}")
                 elif statement["Action"] == "lambda:InvokeFunction":
                     assert text.endswith(":function:${AWS::StackName}-process")
                 elif "s3:" in str(statement["Action"]):
@@ -193,7 +194,7 @@ def test_api_cors_allows_the_frontend_calls():
     cors = FUNCTIONS["ApiFunction"]["Properties"]["FunctionUrlConfig"]["Cors"]
     assert cors["AllowOrigins"] == [{"Ref": "AllowedOrigin"}]
     assert cors["AllowHeaders"] == ["authorization", "content-type"]
-    assert cors["AllowMethods"] == ["GET", "POST", "PATCH", "DELETE"]
+    assert cors["AllowMethods"] == ["GET", "POST", "PUT", "PATCH", "DELETE"]    # PUT: flashcard progress
     assert all(len(method) <= 6 for method in cors["AllowMethods"])      # Lambda rejects "OPTIONS"
     assert TEMPLATE["Parameters"]["AllowedOrigin"]["Default"] == "*"
 
