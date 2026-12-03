@@ -62,7 +62,7 @@ export function Sidebar({ collapsed = false, onToggleCollapsed, onNavigate }: Si
   return (
     <div className="flex h-full flex-col bg-subtle">
       <div className={cn('flex h-14 shrink-0 items-center px-4', collapsed && 'justify-center px-0')}>
-        <Link to="/" onClick={onNavigate} className="rounded-md" aria-label="StudyPartner AI home">
+        <Link to="/" onClick={onNavigate} className="rounded-md" aria-label="Notebook XL home">
           <Wordmark compact={collapsed} />
         </Link>
       </div>

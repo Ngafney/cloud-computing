@@ -22,7 +22,7 @@ if (USE_MOCK_API) {
   root.render(
     <div role="status" className="flex min-h-viewport items-center justify-center bg-background text-sm text-muted-foreground">
       <span className="mr-3 h-4 w-4 animate-spin rounded-full border-2 border-border-strong border-t-transparent" aria-hidden="true" />
-      Starting StudyPartner AI…
+      Starting Notebook XL…
     </div>,
   )
   void loadRuntimeConfig().then(renderApp)

@@ -126,7 +126,7 @@ export function AppShell() {
           >
             <Menu className="h-5 w-5" aria-hidden="true" />
           </Button>
-          <Link to="/" className="rounded-md" aria-label="StudyPartner AI home">
+          <Link to="/" className="rounded-md" aria-label="Notebook XL home">
             <Wordmark />
           </Link>
           <ThemeToggle className="ml-auto" />

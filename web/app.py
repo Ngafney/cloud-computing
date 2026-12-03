@@ -56,9 +56,9 @@ SECURITY_HEADERS = {
     "x-frame-options": "DENY",
 }
 NOT_BUILT_PAGE = (
-    "<!doctype html><meta charset='utf-8'><title>StudyPartner AI</title>"
+    "<!doctype html><meta charset='utf-8'><title>Notebook XL</title>"
     "<body style='font-family:sans-serif;max-width:40rem;margin:4rem auto'>"
-    "<h1>StudyPartner AI</h1><p>The frontend has not been built into this deployment yet. "
+    "<h1>Notebook XL</h1><p>The frontend has not been built into this deployment yet. "
     "Run <code>scripts/build_web</code>, then <code>sam build</code> and <code>sam deploy</code>.</p></body>"
 )
 

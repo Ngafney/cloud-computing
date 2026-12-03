@@ -96,7 +96,7 @@ export default function HomePage() {
 
       {firstRun && (
         <Card className="p-6 sm:p-10">
-          <h2 className="text-xl font-semibold tracking-tight text-foreground">Welcome to StudyPartner AI</h2>
+          <h2 className="text-xl font-semibold tracking-tight text-foreground">Welcome to Notebook XL</h2>
           <p className="mt-1.5 max-w-xl text-sm text-muted-foreground">
             Turn your lecture slides into something you can study from. It takes three steps.
           </p>

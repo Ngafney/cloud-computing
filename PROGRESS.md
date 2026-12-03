@@ -38,6 +38,7 @@ Status values: `todo` · `in progress (name)` · `built, not deployed` · `live,
 | Shorter, proportional explanations | built, not deployed | PR #5. Only new uploads use the new prompts |
 | False "Part of this slide was hard to read" warning | built, not deployed | PR #7. Also fixes already-processed slides |
 | Upload many lectures at once: they queue up instead of failing | built, not deployed | Branch `feat/processing-queue`. Two are processed at a time, the rest show "Queued · #3 in line" and start by themselves. One upload window for a whole pile of PDFs. Limit raised to 60 lectures per user. Not yet tried on AWS: see backend/README.md, "The processing queue" |
+| Rename the site to "Notebook XL" (logo: "Notebook" + bold "XL", tab titles, welcome text) | built, not deployed | Branch `rename-to-notebook-xl`. The AI prompts and backend messages still say "StudyPartner" |
 | Ask for flashcards / quizzes before the lecture is ready | built, not deployed | Same branch. They wait ("queued") and start when processing finishes; several quizzes can be requested in a row |
 | Lectures in alphabetical order, and "Rename" | built, not deployed | Same branch. "CH 2" before "CH 10"; rename from the ⋯ menu on a lecture row or the lecture page (`PATCH /lectures/{id}`) |
 
