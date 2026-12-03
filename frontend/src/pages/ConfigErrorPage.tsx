@@ -10,7 +10,7 @@ export default function ConfigErrorPage({ missing }: { missing: string[] }) {
         <Card className="mt-6 p-6">
           <h1 className="text-lg font-semibold tracking-tight text-foreground">The app isn’t set up yet</h1>
           <p className="mt-2 text-sm text-muted-foreground">
-            StudyPartner AI doesn’t know the address of its backend, so it can’t start.
+            Notebook XL doesn’t know the address of its backend, so it can’t start.
           </p>
           <Callout tone="warning" className="mt-4" title="What’s missing">
             <ul className="mt-1 list-disc space-y-1 pl-5">

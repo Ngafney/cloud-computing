@@ -22,7 +22,7 @@ export function useElementWidth(): [(element: HTMLElement | null) => void, numbe
 /** Sets the browser tab title while the page is shown. */
 export function useDocumentTitle(title: string | null | undefined): void {
   useEffect(() => {
-    document.title = title ? `${title} · StudyPartner AI` : 'StudyPartner AI'
+    document.title = title ? `${title} · Notebook XL` : 'Notebook XL'
   }, [title])
 }
 
